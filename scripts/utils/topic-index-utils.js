@@ -154,33 +154,51 @@ export function unescapeMarkdownText(text) {
  * @returns {string} Normalized difficulty or empty string
  */
 export function normalizeDifficulty(difficulty) {
-  if (typeof difficulty !== "string") {
-    return "";
-  }
+  if (typeof difficulty !== "string") return "";
   const trimmed = difficulty.trim();
-  if (!trimmed) {
-    return "";
+  if (!trimmed) return "";
+  const lower = trimmed.toLowerCase();
+  if (lower === "easy" || lower === "medium" || lower === "hard" || lower === "unknown") {
+    return lower.charAt(0).toUpperCase() + lower.slice(1);
   }
-  switch (trimmed.toLowerCase()) {
-    case "easy":
-      return "Easy";
-    case "medium":
-      return "Medium";
-    case "hard":
-      return "Hard";
-    case "unknown":
-      return "Unknown";
-    default:
-      return trimmed;
-  }
+  return trimmed;
 }
 
-function kebabToPascalCase(slug) {
+export function kebabToPascalCase(slug) {
   return String(slug ?? "")
     .split("-")
     .filter(Boolean)
     .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
     .join("");
+}
+
+/**
+ * Build the canonical problem folder name used across live and bulk syncs.
+ *
+ * @param {string|number} questionFrontendId - LeetCode frontend ID
+ * @param {string} titleSlug - LeetCode problem titleSlug
+ * @param {string} [fallbackSlug=""] - Fallback slug when metadata is incomplete
+ * @returns {string} Canonical folder name (e.g., "167-TwoSumIiInputArrayIsSorted")
+ */
+export function buildProblemFolderSlug(
+  questionFrontendId,
+  titleSlug,
+  fallbackSlug = ""
+) {
+  const id =
+    questionFrontendId !== undefined && questionFrontendId !== null
+      ? String(questionFrontendId).trim()
+      : "";
+  const slug = typeof titleSlug === "string" ? titleSlug.trim().toLowerCase() : "";
+
+  if (id && slug) {
+    const pascal = kebabToPascalCase(slug);
+    if (pascal) {
+      return `${id}-${pascal}`;
+    }
+  }
+
+  return typeof fallbackSlug === "string" ? fallbackSlug.trim() : "";
 }
 
 function normalizeRelativePath(path) {
@@ -258,14 +276,69 @@ export function normalizeProblemEntry(raw) {
   };
 }
 
-/**
- * Deduplicate normalized entries by primary key (titleSlug, then frontend ID, then path).
- *
- * @param {Array<object>} entries - Raw or normalized entries
- * @returns {Array<object>} Deduplicated normalized entries
- */
-export function deduplicateEntries(entries) {
-  return mergeIndexEntries([], entries);
+function parseMarkdownListItem(trimmed) {
+  if (!trimmed.startsWith("- [")) {
+    return null;
+  }
+
+  // Find the unescaped `](` separating link text from destination.
+  let labelEnd = -1;
+  for (let i = 3; i < trimmed.length - 1; i++) {
+    if (trimmed[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (trimmed[i] === "]" && trimmed[i + 1] === "(") {
+      labelEnd = i;
+      break;
+    }
+  }
+
+  if (labelEnd === -1) {
+    return null;
+  }
+
+  // Scan balanced parentheses for the link destination.
+  let depth = 1;
+  let destEnd = -1;
+  for (let i = labelEnd + 2; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) {
+        destEnd = i;
+        break;
+      }
+    }
+  }
+
+  if (destEnd === -1) {
+    return null;
+  }
+
+  const label = trimmed.slice(3, labelEnd).trim();
+  const destination = trimmed.slice(labelEnd + 2, destEnd).trim();
+  if (!label || !destination) {
+    return null;
+  }
+
+  const rest = trimmed.slice(destEnd + 1).trim();
+  let difficulty = "";
+  if (rest) {
+    const diffMatch = rest.match(/^(?:—|--|-)\s*(.+)$/);
+    if (!diffMatch) {
+      return null;
+    }
+    difficulty = diffMatch[1].trim();
+  }
+
+  return { label, destination, difficulty };
 }
 
 /**
@@ -304,15 +377,13 @@ export function parseManagedIndex(readmeContent) {
 
     if (!currentTopic) continue;
 
-    // Match: - [1. Two Sum](./1-TwoSum/) — Easy
-    const itemMatch = trimmed.match(
-      /^-\s+\[(.+?)\]\(([^)]+)\)(?:\s*(?:—|--|-)\s*(.+))?$/
-    );
-    if (!itemMatch) continue;
+    // Match: - [1. Two Sum](./1-TwoSum/) — Easy (including destinations with parentheses)
+    const parsedItem = parseMarkdownListItem(trimmed);
+    if (!parsedItem) continue;
 
-    const rawLabel = unescapeMarkdownText(itemMatch[1].trim());
-    const relativePath = normalizeRelativePath(itemMatch[2]);
-    const difficulty = normalizeDifficulty(itemMatch[3] || "");
+    const rawLabel = unescapeMarkdownText(parsedItem.label);
+    const relativePath = normalizeRelativePath(parsedItem.destination);
+    const difficulty = normalizeDifficulty(parsedItem.difficulty);
 
     const idTitleMatch = rawLabel.match(/^(\d+)\.\s*(.+)$/);
     const questionFrontendId = idTitleMatch ? idTitleMatch[1] : "";
@@ -451,7 +522,7 @@ function compareEntries(a, b) {
  * @returns {string} Managed Markdown section bounded by START/END markers
  */
 export function renderManagedSection(entries) {
-  const deduplicated = deduplicateEntries(entries);
+  const deduplicated = mergeIndexEntries([], entries);
   const topicMap = new Map();
 
   for (const entry of deduplicated) {

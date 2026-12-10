@@ -1,6 +1,7 @@
 import { ENV } from "./environment.js";
 import LeetCodeService from "./scripts/services/leetcode-service.js";
 import SyncService from "./scripts/services/sync-service.js";
+import RepoGithubService from "./scripts/services/github-service.js";
 
 /**
  * Manages LeetCode problem statistics and synchronization state.
@@ -260,6 +261,22 @@ class LeetCodeTrackerController {
           // Always recalculate counter when popup requests stats
           this.initCounter();
           sendResponse(null); // Send null initially, updated stats will be broadcast
+        },
+        updateTopicIndex: async () => {
+          try {
+            const githubService = new RepoGithubService();
+            await githubService.init();
+            const result = await githubService.updateRootReadmeIndex(
+              request.entries || []
+            );
+            sendResponse({ handled: true, success: true, result });
+          } catch (error) {
+            sendResponse({
+              handled: true,
+              success: false,
+              error: error.message,
+            });
+          }
         },
       };
 

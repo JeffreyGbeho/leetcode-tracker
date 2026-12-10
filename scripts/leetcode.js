@@ -108,18 +108,46 @@
             this.problem,
             userComment
           );
-          if (result && result.solutionSynced && !result.indexUpdated) {
-            const indexMsg = result.indexError
-              ? result.indexError.split("\n")[0].slice(0, 100)
-              : "Index update failed";
+          if (!result || result.reason === "already_in_progress") {
+            return;
+          }
+          if (result.reason === "invalid_config") {
+            this.showToast(
+              `Problem ${this.problem.slug || ""} sync failed: GitHub configuration is incomplete`,
+              "error"
+            );
+            return;
+          }
+          if (result.skipped) {
+            if (result.indexError) {
+              const indexMsg = result.indexError.split("\n")[0].slice(0, 100);
+              this.showToast(
+                `Problem ${this.problem.slug || ""} unchanged, but topic index update failed: ${indexMsg}`,
+                "error"
+              );
+            } else {
+              this.showToast(
+                `Problem ${this.problem.slug || ""} already up to date`,
+                "success"
+              );
+            }
+            return;
+          }
+          if (result.solutionSynced && result.indexError) {
+            const indexMsg = result.indexError.split("\n")[0].slice(0, 100);
             this.showToast(
               `Problem ${this.problem.slug || ""} synced, but topic index update failed: ${indexMsg}`,
               "error"
             );
-          } else {
+          } else if (result.solutionSynced) {
             this.showToast(
               `Problem ${this.problem.slug || ""} synced successfully`,
               "success"
+            );
+          } else {
+            this.showToast(
+              `Problem ${this.problem.slug || ""} was not synced`,
+              "error"
             );
           }
         } catch (error) {

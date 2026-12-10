@@ -1,9 +1,11 @@
 import LanguageUtils from "../utils/language-utils.js";
 import LeetCodeService from "../services/leetcode-service.js";
+import { buildProblemFolderSlug } from "../utils/topic-index-utils.js";
 
 export default class Problem {
   constructor() {
     this.slug = "";
+    this.legacySlug = "";
     this.titleSlug = "";
     this.questionFrontendId = "";
     this.problemTitle = "";
@@ -14,6 +16,8 @@ export default class Problem {
     this.code = "";
     this.language = {};
     this.loadToken = 0;
+    this.metadataLoaded = false;
+    this.metadataPromise = null;
   }
 
   /**
@@ -24,12 +28,15 @@ export default class Problem {
    */
   loadProblemFromDOM() {
     this.slug = "";
+    this.legacySlug = "";
     this.titleSlug = "";
     this.questionFrontendId = "";
     this.problemTitle = "";
     this.difficulty = "";
     this.description = "";
     this.topicTags = [];
+    this.metadataLoaded = false;
+    this.metadataPromise = null;
 
     const url = this.getDescriptionUrl();
 
@@ -37,20 +44,16 @@ export default class Problem {
       return Promise.resolve();
     }
 
-    const token = this.loadToken + 1;
-    const domPromise = this.extractProblemInfos(url);
-    const graphqlPromise = this.fetchGraphQLMetadata(this.titleSlug, token);
-
-    return Promise.all([domPromise, graphqlPromise]).then(() => undefined);
+    return this.extractProblemInfos(url);
   }
 
-  async fetchGraphQLMetadata(titleSlug, expectedToken = this.loadToken) {
+  async fetchGraphQLMetadata(titleSlug, expectedToken = this.loadToken, options = {}) {
     if (!titleSlug) {
       return null;
     }
 
     const leetcodeService = new LeetCodeService();
-    const metadata = await leetcodeService.fetchQuestionMetadata(titleSlug);
+    const metadata = await leetcodeService.fetchQuestionMetadata(titleSlug, options);
 
     if (!metadata || expectedToken !== this.loadToken) {
       return null;
@@ -72,19 +75,61 @@ export default class Problem {
       this.topicTags = metadata.topicTags;
     }
 
+    this.applyCanonicalFolderSlug();
     return metadata;
   }
 
-  async ensureMetadata() {
+  applyCanonicalFolderSlug() {
+    if (!this.legacySlug && this.slug) {
+      this.legacySlug = this.slug;
+    }
+    if (!this.questionFrontendId && this.slug) {
+      const idMatch = this.slug.match(/^(\d+)-/);
+      if (idMatch) {
+        this.questionFrontendId = idMatch[1];
+      }
+    }
+    if (this.questionFrontendId && this.titleSlug) {
+      this.slug = buildProblemFolderSlug(
+        this.questionFrontendId,
+        this.titleSlug,
+        this.slug
+      );
+    }
+  }
+
+  async ensureMetadata(options = {}) {
     if (!this.titleSlug) {
       this.getDescriptionUrl();
     }
-    if (
-      this.titleSlug &&
-      (!this.questionFrontendId || !this.problemTitle || this.topicTags.length === 0)
-    ) {
-      await this.fetchGraphQLMetadata(this.titleSlug, this.loadToken);
+    this.applyCanonicalFolderSlug();
+
+    if (this.metadataLoaded || !this.titleSlug) {
+      return null;
     }
+
+    if (this.metadataPromise) {
+      return this.metadataPromise;
+    }
+
+    const expectedToken = this.loadToken;
+    this.metadataPromise = (async () => {
+      try {
+        const metadata = await this.fetchGraphQLMetadata(
+          this.titleSlug,
+          expectedToken,
+          options
+        );
+        if (metadata && expectedToken === this.loadToken) {
+          this.metadataLoaded = true;
+        }
+        return metadata;
+      } finally {
+        this.metadataPromise = null;
+      }
+    })();
+
+    return this.metadataPromise;
   }
 
   getDescriptionUrl() {
@@ -95,7 +140,7 @@ export default class Problem {
         .replace("https://leetcode.com/problems/", "")
         .split("/")[0];
 
-      this.titleSlug = problemName;
+      this.titleSlug = problemName.split(/[?#]/)[0];
       this.problemUrl = `/problems/${problemName}/`;
       return `https://leetcode.com/problems/${problemName}/description/`;
     }
@@ -185,7 +230,18 @@ export default class Problem {
     );
 
     if (problemNameSelector) {
-      this.slug = this.formatProblemName(problemNameSelector.textContent);
+      const rawText = problemNameSelector.textContent || "";
+      const idTitleMatch = rawText.trim().match(/^(\d+)\.\s*(.+)$/);
+      if (idTitleMatch) {
+        if (!this.questionFrontendId) {
+          this.questionFrontendId = idTitleMatch[1];
+        }
+        if (!this.problemTitle) {
+          this.problemTitle = idTitleMatch[2].trim();
+        }
+      }
+      this.slug = this.formatProblemName(rawText);
+      this.legacySlug = this.slug;
     }
   }
 

@@ -2,6 +2,8 @@ import ConfigurationService from "./configuration-service.js";
 import {
   utf8ToBase64,
   base64ToUtf8,
+  buildProblemFolderSlug,
+  normalizeSubfolder,
   normalizeProblemEntry,
   parseManagedIndex,
   mergeIndexEntries,
@@ -75,17 +77,43 @@ export default class GithubService {
     this.problem = problem;
     this.comment = comment;
 
-    if (
-      this.submissionInProgress ||
-      !this.configurationService.isConfigValid(this.userConfig)
-    ) {
-      return;
+    if (this.submissionInProgress) {
+      return {
+        solutionSynced: false,
+        skipped: true,
+        reason: "already_in_progress",
+        indexUpdated: false,
+      };
+    }
+
+    if (!this.configurationService.isConfigValid(this.userConfig)) {
+      return {
+        solutionSynced: false,
+        skipped: true,
+        reason: "invalid_config",
+        indexUpdated: false,
+      };
     }
 
     this.submissionInProgress = true;
 
     try {
-      const fileExists = await this.checkFileExistence();
+      this.getSanitizedSlug();
+      let fileExists = await this.checkFileExistence();
+
+      if (
+        !fileExists &&
+        this.problem?.legacySlug &&
+        this.problem.legacySlug !== this.problem.slug
+      ) {
+        const legacyFolderUrl = this.buildFolderUrl(this.problem.legacySlug);
+        const legacyResponse = await this.fetchWithAuth(legacyFolderUrl, "GET");
+        if (legacyResponse.ok) {
+          this.problem.slug = this.problem.legacySlug;
+          fileExists = await this.checkFileExistence();
+        }
+      }
+
       let solutionSynced = false;
 
       if (fileExists && !this.syncMultipleSubmissionsSettingEnabled) {
@@ -100,9 +128,35 @@ export default class GithubService {
           newContent
         ));
 
-        // Skip update if setting is enabled and content hasn't changed
+        // Skip update if setting is enabled and content hasn't changed,
+        // while still recovering any previously failed pending index entries.
         if (skipDuplicates && contentIsSame) {
-          return { solutionSynced: false, skipped: true, indexUpdated: false };
+          const pending = await this.readPendingIndexEntries();
+          if (pending.length > 0) {
+            try {
+              const indexResult = await this.updateRootReadmeIndex([]);
+              return {
+                solutionSynced: false,
+                skipped: true,
+                reason: "duplicate_content",
+                indexUpdated: Boolean(indexResult?.updated),
+              };
+            } catch (indexError) {
+              return {
+                solutionSynced: false,
+                skipped: true,
+                reason: "duplicate_content",
+                indexUpdated: false,
+                indexError: indexError.message,
+              };
+            }
+          }
+          return {
+            solutionSynced: false,
+            skipped: true,
+            reason: "duplicate_content",
+            indexUpdated: false,
+          };
         }
 
         await this.updateFile(fileExists);
@@ -118,8 +172,14 @@ export default class GithubService {
 
       const entry = this.buildIndexEntry();
       try {
-        await this.updateRootReadmeIndex(entry ? [entry] : []);
-        return { solutionSynced: true, skipped: false, indexUpdated: true };
+        const indexResult = await this.updateRootReadmeIndex(
+          entry ? [entry] : []
+        );
+        return {
+          solutionSynced: true,
+          skipped: false,
+          indexUpdated: Boolean(indexResult?.updated),
+        };
       } catch (indexError) {
         return {
           solutionSynced: true,
@@ -485,9 +545,27 @@ export default class GithubService {
     sanitizedSlug = sanitizedSlug.trim().replace(/^\/+|\/+$/g, "");
     sanitizedSlug = sanitizedSlug.replace(/\/+/g, "/");
     if (!sanitizedSlug || sanitizedSlug === "/" || sanitizedSlug === "-") {
-      sanitizedSlug = `problem-${Date.now()}`;
+      sanitizedSlug = buildProblemFolderSlug(
+        this.problem?.questionFrontendId || this.problem?.questionId,
+        this.problem?.titleSlug,
+        `problem-${Date.now()}`
+      );
+      if (this.problem) {
+        this.problem.slug = sanitizedSlug;
+      }
     }
     return sanitizedSlug;
+  }
+
+  buildFolderUrl(folderSlug) {
+    const cleanSub = normalizeSubfolder(
+      this.userConfig?.leetcode_tracker_subfolder || ""
+    );
+    const subfolder = cleanSub ? `${cleanSub}/` : "";
+    const cleanFolder = String(folderSlug || "")
+      .trim()
+      .replace(/^\/+|\/+$/g, "");
+    return `${this.dataConfig.REPOSITORY_URL}${this.userConfig.leetcode_tracker_username}/${this.userConfig.leetcode_tracker_repo}/contents/${subfolder}${cleanFolder}`;
   }
 
   buildIndexEntry(problem = this.problem) {
@@ -509,7 +587,42 @@ export default class GithubService {
     return `${this.dataConfig.REPOSITORY_URL}${this.userConfig.leetcode_tracker_username}/${this.userConfig.leetcode_tracker_repo}/contents/README.md`;
   }
 
-  async getPendingIndexEntries() {
+  async delegateIndexUpdateToBackground(entries) {
+    const isContentContext =
+      typeof window !== "undefined" && typeof document !== "undefined";
+    if (
+      !isContentContext ||
+      typeof chrome === "undefined" ||
+      typeof chrome.runtime?.sendMessage !== "function"
+    ) {
+      return null;
+    }
+
+    return new Promise((resolve, reject) => {
+      try {
+        chrome.runtime.sendMessage(
+          { type: "updateTopicIndex", entries },
+          (response) => {
+            if (chrome.runtime?.lastError || !response?.handled) {
+              resolve(null);
+              return;
+            }
+            if (!response.success) {
+              reject(
+                new Error(response.error || "Background index update failed")
+              );
+              return;
+            }
+            resolve(response.result || { updated: false });
+          }
+        );
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  async readPendingIndexEntries() {
     try {
       if (typeof chrome !== "undefined" && chrome.storage?.local) {
         const data = await chrome.storage.local.get(PENDING_INDEX_STORAGE_KEY);
@@ -523,25 +636,19 @@ export default class GithubService {
     return [];
   }
 
-  async savePendingIndexEntries(entries) {
+  async writePendingIndexEntries(entries) {
     try {
       if (typeof chrome !== "undefined" && chrome.storage?.local) {
-        await chrome.storage.local.set({
-          [PENDING_INDEX_STORAGE_KEY]: entries,
-        });
+        if (Array.isArray(entries) && entries.length > 0) {
+          await chrome.storage.local.set({
+            [PENDING_INDEX_STORAGE_KEY]: entries,
+          });
+        } else {
+          await chrome.storage.local.remove(PENDING_INDEX_STORAGE_KEY);
+        }
       }
     } catch (_) {
       // Ignore storage write errors
-    }
-  }
-
-  async clearPendingIndexEntries() {
-    try {
-      if (typeof chrome !== "undefined" && chrome.storage?.local) {
-        await chrome.storage.local.remove(PENDING_INDEX_STORAGE_KEY);
-      }
-    } catch (_) {
-      // Ignore storage remove errors
     }
   }
 
@@ -575,20 +682,48 @@ export default class GithubService {
    * @returns {Promise<Object>} Result metadata
    */
   async updateRootReadmeIndex(incomingEntries = [], { maxRetries = 3 } = {}) {
+    if (!this.userConfig || !this.dataConfig) {
+      await this.init();
+    }
+
+    const subfolder = this.userConfig?.leetcode_tracker_subfolder || "";
+    const normalizedIncoming = incomingEntries
+      .map((entry) =>
+        entry && entry.relativePath
+          ? normalizeProblemEntry(entry)
+          : normalizeProblemEntry({ ...entry, subfolder })
+      )
+      .filter(Boolean);
+
+    const delegated = await this.delegateIndexUpdateToBackground(
+      normalizedIncoming
+    );
+    if (delegated !== null) {
+      return delegated;
+    }
+
     const run = async () => {
-      if (!this.userConfig || !this.dataConfig) {
-        await this.init();
-      }
       if (!this.configurationService.isConfigValid(this.userConfig)) {
         throw new Error("Invalid GitHub configuration for README index update");
       }
 
-      const pendingEntries = await this.getPendingIndexEntries();
-      const allIncoming = mergeIndexEntries(pendingEntries, incomingEntries);
+      const pendingEntries = await this.readPendingIndexEntries();
+      const allIncoming = mergeIndexEntries(pendingEntries, normalizedIncoming);
 
       if (allIncoming.length === 0) {
         return { updated: false, skipped: true };
       }
+
+      const syncedSnapshot = new Map(
+        allIncoming.map((entry) => [entry.key, JSON.stringify(entry)])
+      );
+      const clearSyncedPendingEntries = async () => {
+        const latestPending = await this.readPendingIndexEntries();
+        const remaining = latestPending.filter(
+          (entry) => syncedSnapshot.get(entry.key) !== JSON.stringify(entry)
+        );
+        await this.writePendingIndexEntries(remaining);
+      };
 
       const url = this.buildRootReadmeUrl();
 
@@ -619,7 +754,7 @@ export default class GithubService {
           const nextReadme = mergeReadmeContent(existingContent, mergedEntries);
 
           if (existingContent !== null && nextReadme === existingContent) {
-            await this.clearPendingIndexEntries();
+            await clearSyncedPendingEntries();
             return { updated: false, upToDate: true };
           }
 
@@ -635,7 +770,7 @@ export default class GithubService {
           const putResponse = await this.fetchWithAuth(url, "PUT", putBody);
 
           if (putResponse.ok) {
-            await this.clearPendingIndexEntries();
+            await clearSyncedPendingEntries();
             return { updated: true };
           }
 
@@ -656,7 +791,9 @@ export default class GithubService {
           );
         }
       } catch (error) {
-        await this.savePendingIndexEntries(allIncoming);
+        const latestPending = await this.readPendingIndexEntries();
+        const combinedPending = mergeIndexEntries(allIncoming, latestPending);
+        await this.writePendingIndexEntries(combinedPending);
         throw error;
       }
     };
@@ -686,15 +823,7 @@ export default class GithubService {
       throw new Error("No problem set for URL building");
     }
 
-    let sanitizedSlug = this.problem.slug || "";
-
-    sanitizedSlug = sanitizedSlug.trim().replace(/^\/+|\/+$/g, '');
-
-    sanitizedSlug = sanitizedSlug.replace(/\/+/g, '/');
-
-    if (!sanitizedSlug || sanitizedSlug === '/' || sanitizedSlug === '-') {
-      sanitizedSlug = `problem-${Date.now()}`;
-    }
+    const sanitizedSlug = this.getSanitizedSlug();
 
     const dateTime =
       this.syncMultipleSubmissionsSettingEnabled && !isSyncing
