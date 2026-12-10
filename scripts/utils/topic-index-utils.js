@@ -102,6 +102,12 @@ export function normalizeSubfolder(subfolder) {
     .replace(/\/+/g, "/");
 }
 
+function encodePathSegment(segment) {
+  return encodeURIComponent(segment)
+    .replace(/\(/g, "%28")
+    .replace(/\)/g, "%29");
+}
+
 /**
  * Build a GitHub-safe relative folder path from the repository root README.
  *
@@ -118,7 +124,7 @@ export function buildRelativeFolderPath(folderName, subfolder = "") {
     ...(cleanFolder ? cleanFolder.split("/") : []),
   ]
     .filter(Boolean)
-    .map((segment) => encodeURIComponent(segment));
+    .map(encodePathSegment);
 
   if (segments.length === 0) {
     return "./";
@@ -201,6 +207,95 @@ export function buildProblemFolderSlug(
   return typeof fallbackSlug === "string" ? fallbackSlug.trim() : "";
 }
 
+/**
+ * Format a LeetCode problem name using the legacy DOM naming rules
+ * (e.g. "167. Two Sum II - Input Array Is Sorted" -> "167-TwoSumII-InputArrayIsSorted").
+ *
+ * @param {string} problemName - Raw problem name or "ID. Title"
+ * @returns {string} Legacy formatted folder slug
+ */
+export function formatLegacyProblemFolderName(problemName) {
+  if (!problemName) {
+    return "";
+  }
+
+  let formatted = problemName.toString().trim();
+  formatted = formatted.replace(/\./g, "-").replace(/\s+/g, "");
+  formatted = formatted.replace(/^[\/\-_]+|[\/\-_]+$/g, "");
+  formatted = formatted.replace(/\//g, "-");
+  return formatted;
+}
+
+function stableShortHash(input) {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+/**
+ * Derive a deterministic folder name fallback when problem.slug is unavailable.
+ * Avoids timestamp-based drift across instances while preventing collisions.
+ *
+ * @param {object} problem - Problem metadata object
+ * @returns {string} Deterministic folder name
+ * @throws {Error} When no reliable problem identity or content exists
+ */
+export function deriveDeterministicFallbackSlug(problem) {
+  if (!problem || typeof problem !== "object") {
+    throw new Error("Problem metadata is missing a valid identifier");
+  }
+
+  const id =
+    problem.questionFrontendId !== undefined && problem.questionFrontendId !== null
+      ? String(problem.questionFrontendId).trim()
+      : problem.questionId !== undefined && problem.questionId !== null
+        ? String(problem.questionId).trim()
+        : "";
+  const titleSlug =
+    typeof problem.titleSlug === "string" ? problem.titleSlug.trim().toLowerCase() : "";
+  const title =
+    (typeof problem.problemTitle === "string" && problem.problemTitle.trim()) ||
+    (typeof problem.title === "string" && problem.title.trim()) ||
+    "";
+
+  if (id && titleSlug) {
+    return buildProblemFolderSlug(id, titleSlug);
+  }
+  if (titleSlug) {
+    return kebabToPascalCase(titleSlug);
+  }
+  if (id && title) {
+    const formattedTitle = formatLegacyProblemFolderName(title);
+    return formattedTitle ? `${id}-${formattedTitle}` : `problem-${id}`;
+  }
+  if (title) {
+    const formattedTitle = formatLegacyProblemFolderName(title);
+    if (formattedTitle) {
+      return formattedTitle;
+    }
+  }
+  if (id) {
+    return `problem-${id}`;
+  }
+
+  const fingerprintSource = [
+    typeof problem.problemUrl === "string" ? problem.problemUrl.trim() : "",
+    typeof problem.description === "string" ? problem.description.trim() : "",
+    typeof problem.code === "string" ? problem.code.trim() : "",
+  ]
+    .filter(Boolean)
+    .join("|");
+
+  if (!fingerprintSource) {
+    throw new Error("Problem metadata is missing a valid identifier");
+  }
+
+  return `problem-${stableShortHash(fingerprintSource)}`;
+}
+
 function normalizeRelativePath(path) {
   if (typeof path !== "string" || !path.trim()) {
     return "";
@@ -273,7 +368,33 @@ export function normalizeProblemEntry(raw) {
     difficulty: normalizeDifficulty(raw.difficulty),
     topicTags: normalizeTopicTags(raw.topicTags),
     relativePath,
+    ...(typeof raw._rev === "number" && Number.isFinite(raw._rev) && raw._rev > 0
+      ? { _rev: raw._rev }
+      : {}),
   };
+}
+
+function parseTrailingDifficulty(rest) {
+  if (!rest) {
+    return { valid: true, difficulty: "" };
+  }
+  const diffMatch = rest.match(/^(?:—|--|-)\s*(.+)$/);
+  if (!diffMatch) {
+    return { valid: false, difficulty: "" };
+  }
+  const difficulty = diffMatch[1].trim();
+  if (!difficulty || difficulty.includes("](") || difficulty.includes("/")) {
+    return { valid: false, difficulty: "" };
+  }
+  return { valid: true, difficulty };
+}
+
+function isEscapedAt(str, index) {
+  let backslashes = 0;
+  for (let j = index - 1; j >= 0 && str[j] === "\\"; j--) {
+    backslashes++;
+  }
+  return backslashes % 2 === 1;
 }
 
 function parseMarkdownListItem(trimmed) {
@@ -298,10 +419,17 @@ function parseMarkdownListItem(trimmed) {
     return null;
   }
 
-  // Scan balanced parentheses for the link destination.
+  const label = trimmed.slice(3, labelEnd).trim();
+  if (!label) {
+    return null;
+  }
+
+  const destStart = labelEnd + 2;
+
+  // 1. Try balanced parentheses first.
   let depth = 1;
-  let destEnd = -1;
-  for (let i = labelEnd + 2; i < trimmed.length; i++) {
+  let balancedEnd = -1;
+  for (let i = destStart; i < trimmed.length; i++) {
     const ch = trimmed[i];
     if (ch === "\\") {
       i++;
@@ -312,33 +440,35 @@ function parseMarkdownListItem(trimmed) {
     } else if (ch === ")") {
       depth--;
       if (depth === 0) {
-        destEnd = i;
+        balancedEnd = i;
         break;
       }
     }
   }
 
-  if (destEnd === -1) {
-    return null;
-  }
-
-  const label = trimmed.slice(3, labelEnd).trim();
-  const destination = trimmed.slice(labelEnd + 2, destEnd).trim();
-  if (!label || !destination) {
-    return null;
-  }
-
-  const rest = trimmed.slice(destEnd + 1).trim();
-  let difficulty = "";
-  if (rest) {
-    const diffMatch = rest.match(/^(?:—|--|-)\s*(.+)$/);
-    if (!diffMatch) {
-      return null;
+  if (balancedEnd !== -1) {
+    const destination = trimmed.slice(destStart, balancedEnd).trim();
+    const rest = trimmed.slice(balancedEnd + 1).trim();
+    const parsedDiff = parseTrailingDifficulty(rest);
+    if (destination && parsedDiff.valid) {
+      return { label, destination, difficulty: parsedDiff.difficulty };
     }
-    difficulty = diffMatch[1].trim();
   }
 
-  return { label, destination, difficulty };
+  // 2. Fallback for older unbalanced-parenthesis destinations (e.g. "./repo)/1-TwoSum/").
+  for (let i = trimmed.length - 1; i >= destStart; i--) {
+    if (trimmed[i] !== ")" || isEscapedAt(trimmed, i)) {
+      continue;
+    }
+    const destination = trimmed.slice(destStart, i).trim();
+    const rest = trimmed.slice(i + 1).trim();
+    const parsedDiff = parseTrailingDifficulty(rest);
+    if (destination && parsedDiff.valid) {
+      return { label, destination, difficulty: parsedDiff.difficulty };
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -420,19 +550,53 @@ export function parseManagedIndex(readmeContent) {
     .filter(Boolean);
 }
 
+function normalizeTitleForMatch(title) {
+  if (typeof title !== "string") {
+    return "";
+  }
+  return title.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+export function entriesMatch(a, b) {
+  if (!a || !b) {
+    return false;
+  }
+
+  const idA = a.questionFrontendId ? String(a.questionFrontendId).trim() : "";
+  const idB = b.questionFrontendId ? String(b.questionFrontendId).trim() : "";
+
+  // 1. Authoritative frontend ID match when both entries have IDs.
+  if (idA && idB) {
+    return idA === idB;
+  }
+
+  const slugA = a.titleSlug ? String(a.titleSlug).trim().toLowerCase() : "";
+  const slugB = b.titleSlug ? String(b.titleSlug).trim().toLowerCase() : "";
+
+  // 2. Compare non-empty titleSlug when at least one ID is unavailable.
+  if (slugA && slugB) {
+    return slugA === slugB;
+  }
+
+  // 3. Migration fallback when stable identifiers are missing on at least one side.
+  const titleA = normalizeTitleForMatch(a.title || a.problemTitle);
+  const titleB = normalizeTitleForMatch(b.title || b.problemTitle);
+  if (titleA && titleB && titleA === titleB) {
+    return true;
+  }
+
+  // 4. Final fallback to normalized relativePath.
+  const pathA = a.relativePath ? normalizeRelativePath(a.relativePath) : "";
+  const pathB = b.relativePath ? normalizeRelativePath(b.relativePath) : "";
+  if (pathA && pathB) {
+    return pathA === pathB;
+  }
+
+  return Boolean(a.key && b.key && a.key === b.key);
+}
+
 function findMatchingIndex(list, candidate) {
-  return list.findIndex((existing) => {
-    if (candidate.titleSlug && existing.titleSlug) {
-      return candidate.titleSlug === existing.titleSlug;
-    }
-    if (candidate.questionFrontendId && existing.questionFrontendId) {
-      return candidate.questionFrontendId === existing.questionFrontendId;
-    }
-    if (candidate.relativePath && existing.relativePath) {
-      return candidate.relativePath === existing.relativePath;
-    }
-    return candidate.key === existing.key;
-  });
+  return list.findIndex((existing) => entriesMatch(existing, candidate));
 }
 
 /**
@@ -471,17 +635,34 @@ export function mergeIndexEntries(existingEntries = [], incomingEntries = []) {
 }
 
 function combineEntries(existing, incoming) {
-  const titleSlug = incoming.titleSlug || existing.titleSlug;
+  const revExisting =
+    typeof existing._rev === "number" && Number.isFinite(existing._rev)
+      ? existing._rev
+      : 0;
+  const revIncoming =
+    typeof incoming._rev === "number" && Number.isFinite(incoming._rev)
+      ? incoming._rev
+      : 0;
+
+  // If both carry revisions and incoming is strictly older, keep existing authoritative.
+  const primary =
+    revExisting > 0 && revIncoming > 0 && revIncoming < revExisting
+      ? existing
+      : incoming;
+  const secondary = primary === incoming ? existing : incoming;
+
+  const titleSlug = primary.titleSlug || secondary.titleSlug;
   const questionFrontendId =
-    incoming.questionFrontendId || existing.questionFrontendId;
-  const relativePath = incoming.relativePath || existing.relativePath;
-  const title = incoming.title || existing.title;
-  const difficulty = incoming.difficulty || existing.difficulty;
+    primary.questionFrontendId || secondary.questionFrontendId;
+  const relativePath = primary.relativePath || secondary.relativePath;
+  const title = primary.title || secondary.title;
+  const difficulty = primary.difficulty || secondary.difficulty;
   const topicTags =
-    incoming.topicTags.length > 0 ? incoming.topicTags : existing.topicTags;
+    primary.topicTags.length > 0 ? primary.topicTags : secondary.topicTags;
   const key =
     titleSlug ||
     (questionFrontendId ? `id:${questionFrontendId}` : relativePath);
+  const maxRev = Math.max(revExisting, revIncoming);
 
   return {
     key,
@@ -491,6 +672,7 @@ function combineEntries(existing, incoming) {
     difficulty,
     topicTags,
     relativePath,
+    ...(maxRev > 0 ? { _rev: maxRev } : {}),
   };
 }
 

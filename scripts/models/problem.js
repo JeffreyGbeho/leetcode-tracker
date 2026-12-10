@@ -1,6 +1,9 @@
 import LanguageUtils from "../utils/language-utils.js";
 import LeetCodeService from "../services/leetcode-service.js";
-import { buildProblemFolderSlug } from "../utils/topic-index-utils.js";
+import {
+  buildProblemFolderSlug,
+  formatLegacyProblemFolderName,
+} from "../utils/topic-index-utils.js";
 
 export default class Problem {
   constructor() {
@@ -113,7 +116,7 @@ export default class Problem {
     }
 
     const expectedToken = this.loadToken;
-    this.metadataPromise = (async () => {
+    const promise = (async () => {
       try {
         const metadata = await this.fetchGraphQLMetadata(
           this.titleSlug,
@@ -125,27 +128,39 @@ export default class Problem {
         }
         return metadata;
       } finally {
-        this.metadataPromise = null;
+        if (this.metadataPromise === promise) {
+          this.metadataPromise = null;
+        }
       }
     })();
 
-    return this.metadataPromise;
+    this.metadataPromise = promise;
+    return promise;
   }
 
   getDescriptionUrl() {
-    const url = window.location.href;
+    const rawUrl = window?.location?.href || "";
 
-    if (url.includes("leetcode.com/problems/")) {
-      const problemName = url
-        .replace("https://leetcode.com/problems/", "")
-        .split("/")[0];
-
-      this.titleSlug = problemName.split(/[?#]/)[0];
-      this.problemUrl = `/problems/${problemName}/`;
-      return `https://leetcode.com/problems/${problemName}/description/`;
+    if (!rawUrl.includes("leetcode.com/problems/")) {
+      return "";
     }
 
-    return "";
+    let pathname = "";
+    try {
+      pathname = new URL(rawUrl).pathname;
+    } catch (_) {
+      pathname = rawUrl.replace(/^https?:\/\/[^/]+/i, "").split(/[?#]/)[0];
+    }
+
+    const match = pathname.match(/\/problems\/([^/?#]+)/i);
+    const problemSlug = match ? match[1].trim() : "";
+    if (!problemSlug) {
+      return "";
+    }
+
+    this.titleSlug = problemSlug;
+    this.problemUrl = `/problems/${problemSlug}/`;
+    return `https://leetcode.com/problems/${problemSlug}/description/`;
   }
 
   extractLanguageFromDOM() {
@@ -271,18 +286,6 @@ export default class Problem {
   }
 
   formatProblemName(problemName) {
-    if (!problemName) {
-      return "";
-    }
-
-    let formatted = problemName.toString().trim();
-
-    formatted = formatted.replace(/\./g, "-").replace(/\s+/g, "");
-
-    formatted = formatted.replace(/^[\/\-_]+|[\/\-_]+$/g, '');
-
-    formatted = formatted.replace(/\//g, '-');
-
-    return formatted;
+    return formatLegacyProblemFolderName(problemName);
   }
 }

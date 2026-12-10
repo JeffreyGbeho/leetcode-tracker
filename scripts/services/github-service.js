@@ -3,6 +3,8 @@ import {
   utf8ToBase64,
   base64ToUtf8,
   buildProblemFolderSlug,
+  deriveDeterministicFallbackSlug,
+  entriesMatch,
   normalizeSubfolder,
   normalizeProblemEntry,
   parseManagedIndex,
@@ -12,6 +14,68 @@ import {
 
 const PENDING_INDEX_STORAGE_KEY = "leetcode_tracker_pending_index_entries";
 let readmeWriteQueue = Promise.resolve();
+let revisionSeq = 0;
+
+function nextRevision(minRevision = 0) {
+  revisionSeq += 1;
+  return Math.max(
+    Date.now() * 1000 + (revisionSeq % 1000),
+    minRevision + 1
+  );
+}
+
+function entrySnapshotSignature(entry) {
+  const normalized = normalizeProblemEntry(entry);
+  if (!normalized) {
+    return "";
+  }
+  const { _rev, ...contentOnly } = normalized;
+  return JSON.stringify(contentOnly);
+}
+
+/**
+ * Determine whether a pending entry in storage is genuinely newer than both
+ * the synced batch and the base snapshot read at the start of the operation.
+ * Never uses _pendingId as a freshness signal.
+ */
+function isGenuinelyNewerPendingEntry(pendingEntry, syncedEntry, basePending) {
+  const pendingRev =
+    typeof pendingEntry?._rev === "number" && Number.isFinite(pendingEntry._rev)
+      ? pendingEntry._rev
+      : 0;
+  const syncedRev =
+    typeof syncedEntry?._rev === "number" && Number.isFinite(syncedEntry._rev)
+      ? syncedEntry._rev
+      : 0;
+
+  if (pendingRev > 0 && syncedRev > 0) {
+    return pendingRev > syncedRev;
+  }
+
+  const pendingSig = entrySnapshotSignature(pendingEntry);
+  if (!pendingSig) {
+    return false;
+  }
+
+  // If it matches the base snapshot content (even with a new _pendingId), it is stale.
+  if (
+    Array.isArray(basePending) &&
+    basePending.some(
+      (base) =>
+        entriesMatch(base, pendingEntry) &&
+        entrySnapshotSignature(base) === pendingSig
+    )
+  ) {
+    return false;
+  }
+
+  // If it matches the synced content, it is already reflected in the README.
+  if (syncedEntry && entrySnapshotSignature(syncedEntry) === pendingSig) {
+    return false;
+  }
+
+  return true;
+}
 
 /**
  * Service for managing GitHub repository operations for LeetCode problem synchronization.
@@ -106,10 +170,8 @@ export default class GithubService {
         this.problem?.legacySlug &&
         this.problem.legacySlug !== this.problem.slug
       ) {
-        const legacyFolderUrl = this.buildFolderUrl(this.problem.legacySlug);
-        const legacyResponse = await this.fetchWithAuth(legacyFolderUrl, "GET");
-        if (legacyResponse.ok) {
-          this.problem.slug = this.problem.legacySlug;
+        const resolvedSlug = await this.resolveExistingFolderSlug();
+        if (resolvedSlug === this.problem.legacySlug) {
           fileExists = await this.checkFileExistence();
         }
       }
@@ -545,16 +607,48 @@ export default class GithubService {
     sanitizedSlug = sanitizedSlug.trim().replace(/^\/+|\/+$/g, "");
     sanitizedSlug = sanitizedSlug.replace(/\/+/g, "/");
     if (!sanitizedSlug || sanitizedSlug === "/" || sanitizedSlug === "-") {
-      sanitizedSlug = buildProblemFolderSlug(
-        this.problem?.questionFrontendId || this.problem?.questionId,
-        this.problem?.titleSlug,
-        `problem-${Date.now()}`
-      );
+      sanitizedSlug = deriveDeterministicFallbackSlug(this.problem);
       if (this.problem) {
         this.problem.slug = sanitizedSlug;
       }
     }
     return sanitizedSlug;
+  }
+
+  /**
+   * Resolve whether an existing legacy DOM-named folder already exists on GitHub
+   * before creating a new canonical folder for the same problem.
+   *
+   * @returns {Promise<string>} Resolved folder slug to use for uploads and indexing
+   */
+  async resolveExistingFolderSlug() {
+    const canonicalSlug = this.getSanitizedSlug();
+    const legacySlug = this.problem?.legacySlug
+      ? String(this.problem.legacySlug).trim().replace(/^\/+|\/+$/g, "")
+      : "";
+
+    if (!legacySlug || legacySlug === canonicalSlug) {
+      return canonicalSlug;
+    }
+
+    const canonicalResponse = await this.fetchWithAuth(
+      this.buildFolderUrl(canonicalSlug),
+      "GET"
+    );
+    if (canonicalResponse.ok || canonicalResponse.status !== 404) {
+      return canonicalSlug;
+    }
+
+    const legacyResponse = await this.fetchWithAuth(
+      this.buildFolderUrl(legacySlug),
+      "GET"
+    );
+    if (legacyResponse.ok) {
+      this.problem.slug = legacySlug;
+      return legacySlug;
+    }
+
+    return canonicalSlug;
   }
 
   buildFolderUrl(folderSlug) {
@@ -587,24 +681,54 @@ export default class GithubService {
     return `${this.dataConfig.REPOSITORY_URL}${this.userConfig.leetcode_tracker_username}/${this.userConfig.leetcode_tracker_repo}/contents/README.md`;
   }
 
+  isBrowserContentContext() {
+    return typeof window !== "undefined" && typeof document !== "undefined";
+  }
+
+  async persistPendingOnMessagingFailure(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return;
+    }
+    const existingPending = await this.readPendingIndexEntries();
+    const combined = mergeIndexEntries(existingPending, entries);
+    await this.writePendingIndexEntries(combined);
+  }
+
   async delegateIndexUpdateToBackground(entries) {
-    const isContentContext =
-      typeof window !== "undefined" && typeof document !== "undefined";
+    if (!this.isBrowserContentContext()) {
+      return null;
+    }
+
     if (
-      !isContentContext ||
       typeof chrome === "undefined" ||
       typeof chrome.runtime?.sendMessage !== "function"
     ) {
-      return null;
+      await this.persistPendingOnMessagingFailure(entries);
+      throw new Error(
+        "Background service worker messaging is unavailable for README index update"
+      );
     }
 
     return new Promise((resolve, reject) => {
       try {
         chrome.runtime.sendMessage(
           { type: "updateTopicIndex", entries },
-          (response) => {
-            if (chrome.runtime?.lastError || !response?.handled) {
-              resolve(null);
+          async (response) => {
+            const lastError = chrome.runtime?.lastError;
+            if (lastError) {
+              const errorMessage =
+                lastError.message || "Background index update messaging failed";
+              await this.persistPendingOnMessagingFailure(entries);
+              reject(new Error(errorMessage));
+              return;
+            }
+            if (!response?.handled) {
+              await this.persistPendingOnMessagingFailure(entries);
+              reject(
+                new Error(
+                  "Background index update handler did not acknowledge the request"
+                )
+              );
               return;
             }
             if (!response.success) {
@@ -616,8 +740,10 @@ export default class GithubService {
             resolve(response.result || { updated: false });
           }
         );
-      } catch (_) {
-        resolve(null);
+      } catch (error) {
+        this.persistPendingOnMessagingFailure(entries).finally(() =>
+          reject(error)
+        );
       }
     });
   }
@@ -640,12 +766,23 @@ export default class GithubService {
     try {
       if (typeof chrome !== "undefined" && chrome.storage?.local) {
         if (Array.isArray(entries) && entries.length > 0) {
-          await chrome.storage.local.set({
-            [PENDING_INDEX_STORAGE_KEY]: entries,
-          });
-        } else {
-          await chrome.storage.local.remove(PENDING_INDEX_STORAGE_KEY);
+          const normalizedList = entries
+            .map((entry) => {
+              const normalized = normalizeProblemEntry(entry);
+              if (!normalized) return null;
+              return normalized._rev
+                ? normalized
+                : { ...normalized, _rev: nextRevision() };
+            })
+            .filter(Boolean);
+          if (normalizedList.length > 0) {
+            await chrome.storage.local.set({
+              [PENDING_INDEX_STORAGE_KEY]: normalizedList,
+            });
+            return;
+          }
         }
+        await chrome.storage.local.remove(PENDING_INDEX_STORAGE_KEY);
       }
     } catch (_) {
       // Ignore storage write errors
@@ -688,11 +825,13 @@ export default class GithubService {
 
     const subfolder = this.userConfig?.leetcode_tracker_subfolder || "";
     const normalizedIncoming = incomingEntries
-      .map((entry) =>
-        entry && entry.relativePath
-          ? normalizeProblemEntry(entry)
-          : normalizeProblemEntry({ ...entry, subfolder })
-      )
+      .map((entry) => {
+        const normalized =
+          entry && entry.relativePath
+            ? normalizeProblemEntry(entry)
+            : normalizeProblemEntry({ ...entry, subfolder });
+        return normalized;
+      })
       .filter(Boolean);
 
     const delegated = await this.delegateIndexUpdateToBackground(
@@ -707,21 +846,42 @@ export default class GithubService {
         throw new Error("Invalid GitHub configuration for README index update");
       }
 
-      const pendingEntries = await this.readPendingIndexEntries();
-      const allIncoming = mergeIndexEntries(pendingEntries, normalizedIncoming);
+      const rawBasePending = await this.readPendingIndexEntries();
+      const basePending = rawBasePending
+        .map((entry) => normalizeProblemEntry(entry))
+        .filter(Boolean);
+
+      const maxBaseRev = basePending.reduce(
+        (max, entry) => Math.max(max, entry._rev || 0),
+        0
+      );
+      const versionedIncoming = normalizedIncoming.map((entry) =>
+        entry._rev
+          ? entry
+          : { ...entry, _rev: nextRevision(maxBaseRev) }
+      );
+
+      const allIncoming = mergeIndexEntries(basePending, versionedIncoming);
 
       if (allIncoming.length === 0) {
         return { updated: false, skipped: true };
       }
 
-      const syncedSnapshot = new Map(
-        allIncoming.map((entry) => [entry.key, JSON.stringify(entry)])
-      );
       const clearSyncedPendingEntries = async () => {
         const latestPending = await this.readPendingIndexEntries();
-        const remaining = latestPending.filter(
-          (entry) => syncedSnapshot.get(entry.key) !== JSON.stringify(entry)
-        );
+        const remaining = latestPending.filter((entry) => {
+          const matchedSynced = allIncoming.find((synced) =>
+            entriesMatch(entry, synced)
+          );
+          if (!matchedSynced) {
+            return true;
+          }
+          return isGenuinelyNewerPendingEntry(
+            entry,
+            matchedSynced,
+            basePending
+          );
+        });
         await this.writePendingIndexEntries(remaining);
       };
 
@@ -792,7 +952,17 @@ export default class GithubService {
         }
       } catch (error) {
         const latestPending = await this.readPendingIndexEntries();
-        const combinedPending = mergeIndexEntries(allIncoming, latestPending);
+        const concurrentNewer = latestPending.filter((entry) => {
+          const matchedSynced = allIncoming.find((synced) =>
+            entriesMatch(entry, synced)
+          );
+          return isGenuinelyNewerPendingEntry(
+            entry,
+            matchedSynced,
+            basePending
+          );
+        });
+        const combinedPending = mergeIndexEntries(allIncoming, concurrentNewer);
         await this.writePendingIndexEntries(combinedPending);
         throw error;
       }

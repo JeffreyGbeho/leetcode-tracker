@@ -9,8 +9,10 @@ import {
   normalizeSubfolder,
   buildRelativeFolderPath,
   buildProblemFolderSlug,
+  deriveDeterministicFallbackSlug,
   escapeMarkdownText,
   normalizeProblemEntry,
+  entriesMatch,
   parseManagedIndex,
   mergeIndexEntries,
   renderManagedSection,
@@ -356,9 +358,10 @@ test("parseManagedIndex retains entries with parentheses in folder paths and sub
   const readme2 = mergeReadmeContent(existingReadme, merged1);
   assert.ok(readme2.includes("- [50. Pow(x, n)](./50-Pow(x%2Cn)/) — Medium"));
   assert.ok(readme2.includes("- [69. Sqrt(x)](./69-Sqrt(x)/) — Easy"));
-  assert.ok(readme2.includes("- [1. Two Sum](./repo%20(main)/1-TwoSum/) — Easy"));
+  assert.ok(readme2.includes("- [1. Two Sum](./repo%20%28main%29/1-TwoSum/) — Easy"));
 
-  // Second round-trip: parse readme2 and merge another problem; paths must not double-encode
+  // Second round-trip: parse readme2 and merge another problem with unbalanced ')' subfolder
+  // and parenthesized problem folder; paths must round-trip without double-encoding
   const parsed2 = parseManagedIndex(readme2);
   assert.equal(parsed2.length, 3);
   const merged2 = mergeIndexEntries(parsed2, [
@@ -369,16 +372,198 @@ test("parseManagedIndex retains entries with parentheses in folder paths and sub
       difficulty: "Medium",
       topicTags: [{ name: "Linked List", slug: "linked-list" }],
       folderName: "2-AddTwoNumbers",
-      subfolder: "repo (main)",
+      subfolder: "repo)",
+    },
+    {
+      questionFrontendId: "372",
+      problemTitle: "Super Pow(x, n)",
+      titleSlug: "super-pow",
+      difficulty: "Medium",
+      topicTags: [{ name: "Math", slug: "math" }],
+      folderName: "372-SuperPow(x, n)",
+      subfolder: "repo)",
     },
   ]);
   const readme3 = mergeReadmeContent(readme2, merged2);
 
   assert.ok(readme3.includes("- [50. Pow(x, n)](./50-Pow(x%2Cn)/) — Medium"));
   assert.ok(readme3.includes("- [69. Sqrt(x)](./69-Sqrt(x)/) — Easy"));
-  assert.ok(readme3.includes("- [1. Two Sum](./repo%20(main)/1-TwoSum/) — Easy"));
-  assert.ok(!readme3.includes("%2520"));
-  assert.ok(!readme3.includes("%252C"));
+  assert.ok(readme3.includes("- [1. Two Sum](./repo%20%28main%29/1-TwoSum/) — Easy"));
+  assert.ok(readme3.includes("- [2. Add Two Numbers](./repo%29/2-AddTwoNumbers/) — Medium"));
+  assert.ok(
+    readme3.includes("- [372. Super Pow(x, n)](./repo%29/372-SuperPow%28x%2C%20n%29/) — Medium")
+  );
+
+  // Third round-trip: consecutive update preserves every entry verbatim
+  const parsed3 = parseManagedIndex(readme3);
+  assert.equal(parsed3.length, 5);
+  const readme4 = mergeReadmeContent(readme3, parsed3);
+  assert.equal(readme4, readme3);
+  assert.ok(!readme4.includes("%2520"));
+  assert.ok(!readme4.includes("%2528"));
+  assert.ok(!readme4.includes("%2529"));
+  assert.ok(!readme4.includes("%252C"));
+});
+
+test("buildRelativeFolderPath encodes unbalanced and balanced parentheses safely", () => {
+  assert.equal(buildRelativeFolderPath("1-TwoSum", "repo)"), "./repo%29/1-TwoSum/");
+  assert.equal(
+    buildRelativeFolderPath("1-TwoSum", "repo (main)"),
+    "./repo%20%28main%29/1-TwoSum/"
+  );
+  assert.equal(
+    buildRelativeFolderPath("50-Pow(x, n)", ""),
+    "./50-Pow%28x%2C%20n%29/"
+  );
+});
+
+test("deriveDeterministicFallbackSlug avoids timestamp drift and collisions", () => {
+  const fromTitle1 = deriveDeterministicFallbackSlug({ problemTitle: "Two Sum", code: "a" });
+  const fromTitle2 = deriveDeterministicFallbackSlug({ problemTitle: "Two Sum", code: "b" });
+  assert.equal(fromTitle1, "TwoSum");
+  assert.equal(fromTitle2, "TwoSum");
+
+  const anon1a = deriveDeterministicFallbackSlug({ code: "function a() { return 1; }" });
+  const anon1b = deriveDeterministicFallbackSlug({ code: "function a() { return 1; }" });
+  const anon2 = deriveDeterministicFallbackSlug({ code: "function b() { return 2; }" });
+  assert.equal(anon1a, anon1b);
+  assert.ok(anon1a.startsWith("problem-"));
+  assert.notEqual(anon1a, anon2);
+
+  assert.throws(
+    () => deriveDeterministicFallbackSlug({}),
+    /missing a valid identifier/
+  );
+});
+
+test("entriesMatch enforces authoritative IDs, titleSlug, exact title migration, and path fallbacks", () => {
+  // 1. No-ID -> ID/titleSlug with changed path (exact normalized title migration)
+  const oldNoId = normalizeProblemEntry({
+    title: "Two Sum",
+    relativePath: "./TwoSum/",
+    topicTags: [{ name: "Array", slug: "array" }],
+  });
+  const newWithId = normalizeProblemEntry({
+    questionFrontendId: "1",
+    titleSlug: "two-sum",
+    problemTitle: "Two Sum",
+    relativePath: "./1-TwoSum/",
+    topicTags: [
+      { name: "Array", slug: "array" },
+      { name: "Hash Table", slug: "hash-table" },
+    ],
+  });
+  assert.equal(entriesMatch(oldNoId, newWithId), true);
+  const migrated = mergeIndexEntries([oldNoId], [newWithId]);
+  assert.equal(migrated.length, 1);
+  assert.equal(migrated[0].relativePath, "./1-TwoSum/");
+  assert.equal(migrated[0].questionFrontendId, "1");
+
+  // 2. Same ID with changed titleSlug -> same problem
+  assert.equal(
+    entriesMatch(
+      { questionFrontendId: "10", titleSlug: "old-slug", title: "Ten" },
+      { questionFrontendId: "10", titleSlug: "new-slug", title: "Ten" }
+    ),
+    true
+  );
+
+  // 3. Different IDs with identical titleSlug -> different problems (authoritative IDs)
+  const diffIds = mergeIndexEntries(
+    [
+      { questionFrontendId: "1", titleSlug: "shared-slug", title: "One", folderName: "1-One" },
+      { questionFrontendId: "2", titleSlug: "shared-slug", title: "Two", folderName: "2-Two" },
+    ],
+    []
+  );
+  assert.equal(diffIds.length, 2);
+
+  // 4. Same titleSlug with missing ID on one side -> same problem
+  assert.equal(
+    entriesMatch(
+      { questionFrontendId: "", titleSlug: "two-sum", title: "Two Sum" },
+      { questionFrontendId: "1", titleSlug: "two-sum", title: "Two Sum" }
+    ),
+    true
+  );
+
+  // 5. Similar but non-identical titles without shared ID/slug -> separate problems
+  assert.equal(
+    entriesMatch(
+      { title: "Two Sum", relativePath: "./TwoSum/" },
+      { questionFrontendId: "167", titleSlug: "two-sum-ii", title: "Two Sum II", relativePath: "./167-TwoSumII/" }
+    ),
+    false
+  );
+
+  // 6. Parsed unnumbered README entry reconciled with new live metadata
+  const legacyReadme = [
+    MANAGED_START,
+    "### Array",
+    "- [Two Sum](./TwoSum/) — Easy",
+    MANAGED_END,
+  ].join("\n");
+  const parsed = parseManagedIndex(legacyReadme);
+  const reconciled = mergeIndexEntries(parsed, [newWithId]);
+  assert.equal(reconciled.length, 1);
+  assert.equal(reconciled[0].relativePath, "./1-TwoSum/");
+  assert.equal(reconciled[0].questionFrontendId, "1");
+});
+
+test("parseManagedIndex and mergeReadmeContent preserve raw unbalanced and balanced parenthesized destinations", () => {
+  const legacyReadme = [
+    "# Legacy Repo",
+    "",
+    MANAGED_START,
+    "## LeetCode Solutions Index",
+    "",
+    "_This section is automatically generated by LeetCode Tracker. Do not edit between these markers._",
+    "",
+    "### Array",
+    "- [1. Two Sum](./repo)/1-TwoSum/) — Easy",
+    "- [2. Add Two Numbers](./repo (main)/2-AddTwoNumbers/) — Medium",
+    "- [3. Nested](./a(b(c))/3-Nested/) — Hard",
+    "- [4. Encoded](./repo%29/4-Encoded/) — Easy",
+    "",
+    MANAGED_END,
+    "",
+  ].join("\n");
+
+  const parsed = parseManagedIndex(legacyReadme);
+  assert.equal(parsed.length, 4);
+  assert.equal(parsed[0].relativePath, "./repo)/1-TwoSum/");
+  assert.equal(parsed[0].difficulty, "Easy");
+  assert.equal(parsed[1].relativePath, "./repo (main)/2-AddTwoNumbers/");
+  assert.equal(parsed[2].relativePath, "./a(b(c))/3-Nested/");
+  assert.equal(parsed[3].relativePath, "./repo%29/4-Encoded/");
+
+  // Merge a new problem with newly encoded %28/%29 subfolder and verify all 4 legacy entries survive verbatim
+  const updated = mergeReadmeContent(
+    legacyReadme,
+    mergeIndexEntries(parsed, [
+      {
+        questionFrontendId: "5",
+        titleSlug: "five",
+        problemTitle: "Five",
+        difficulty: "Medium",
+        topicTags: [{ name: "String", slug: "string" }],
+        folderName: "5-Five",
+        subfolder: "repo)",
+      },
+    ])
+  );
+
+  assert.ok(updated.includes("- [1. Two Sum](./repo)/1-TwoSum/) — Easy"));
+  assert.ok(updated.includes("- [2. Add Two Numbers](./repo (main)/2-AddTwoNumbers/) — Medium"));
+  assert.ok(updated.includes("- [3. Nested](./a(b(c))/3-Nested/) — Hard"));
+  assert.ok(updated.includes("- [4. Encoded](./repo%29/4-Encoded/) — Easy"));
+  assert.ok(updated.includes("- [5. Five](./repo%29/5-Five/) — Medium"));
+  assert.ok(!updated.includes("%2529"));
+
+  // Second consecutive update keeps everything identical
+  const parsedAgain = parseManagedIndex(updated);
+  assert.equal(parsedAgain.length, 5);
+  assert.equal(mergeReadmeContent(updated, parsedAgain), updated);
 });
 
 test("buildProblemFolderSlug produces canonical PascalCase folder names", () => {

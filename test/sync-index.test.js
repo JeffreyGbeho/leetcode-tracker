@@ -814,11 +814,11 @@ test("duplicate-content skip recovers pending entries, guard returns are structu
     indexUpdated: false,
   });
 
-  // Consistent fallback slug when problem.slug is empty + accurate indexUpdated=false when README unchanged
+  // Consistent deterministic fallback slug when problem.slug is empty + accurate indexUpdated=false when README unchanged
   store.leetcode_tracker_token = "test-token";
   store.leetcode_tracker_code_submit = false;
   const freshService = new GithubService();
-  const emptySlugProblem = makeProblem({ slug: "" });
+  const emptySlugProblem = makeProblem({ slug: "", problemTitle: "" });
   emptySlugProblem.questionFrontendId = "";
   emptySlugProblem.titleSlug = "";
   const firstFallbackRes = await freshService.submitToGitHub(emptySlugProblem);
@@ -831,8 +831,669 @@ test("duplicate-content skip recovers pending entries, guard returns are structu
   const readmeAfterFallback = base64ToUtf8(repoFiles.get("README.md").content);
   assert.ok(readmeAfterFallback.includes(`./${emptySlugProblem.slug}/`));
 
-  // Resubmitting identical metadata results in indexUpdated: false (already up to date)
-  const secondRes = await freshService.submitToGitHub(emptySlugProblem);
+  // A second Problem instance with identical content derives the exact same fallback slug
+  const secondEmptySlugProblem = makeProblem({ slug: "", problemTitle: "" });
+  secondEmptySlugProblem.questionFrontendId = "";
+  secondEmptySlugProblem.titleSlug = "";
+  const secondRes = await freshService.submitToGitHub(secondEmptySlugProblem);
+  assert.equal(secondEmptySlugProblem.slug, emptySlugProblem.slug);
   assert.equal(secondRes.solutionSynced, true);
   assert.equal(secondRes.indexUpdated, false);
+});
+
+test("stale pending entries are cleared on superseded path, topic tags, and id:1 vs titleSlug keys, never rolling back README", async () => {
+  const store = createMockChromeStorage();
+  const repoFiles = new Map();
+  let failPut = false;
+
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return repoFiles.has("README.md")
+        ? jsonResponse(200, repoFiles.get("README.md"))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      if (failPut) return jsonResponse(500, { message: "Server Error" });
+      const body = JSON.parse(options.body);
+      repoFiles.set("README.md", { content: body.content, sha: `sha-${repoFiles.size + 1}` });
+      return jsonResponse(200, {});
+    }
+  };
+
+  const githubService = new GithubService();
+  await githubService.init();
+
+  // 1 & 2. Stale pending entry with old path & old tags -> superseded by newer path & tags
+  store.leetcode_tracker_pending_index_entries = [
+    {
+      key: "two-sum",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      title: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      relativePath: "./1-OldPath/",
+      _pendingId: "stale-1",
+    },
+  ];
+
+  // 4. Even if the newer update fails, stale ./1-OldPath/ must not override newer ./1-TwoSum/
+  failPut = true;
+  await assert.rejects(() =>
+    githubService.updateRootReadmeIndex([
+      {
+        titleSlug: "two-sum",
+        questionFrontendId: "1",
+        problemTitle: "Two Sum",
+        difficulty: "Easy",
+        topicTags: [
+          { name: "Array", slug: "array" },
+          { name: "Hash Table", slug: "hash-table" },
+        ],
+        folderName: "1-TwoSum",
+      },
+    ])
+  );
+  assert.equal(store.leetcode_tracker_pending_index_entries.length, 1);
+  assert.equal(store.leetcode_tracker_pending_index_entries[0].relativePath, "./1-TwoSum/");
+  assert.equal(store.leetcode_tracker_pending_index_entries[0].topicTags.length, 2);
+
+  // Reset to stale pending entry (same titleSlug, old path & tags), then succeed with newer entry
+  store.leetcode_tracker_pending_index_entries = [
+    {
+      key: "two-sum",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      title: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      relativePath: "./1-OldPath/",
+      _pendingId: "stale-2",
+    },
+  ];
+  failPut = false;
+  await githubService.updateRootReadmeIndex([
+    {
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [
+        { name: "Array", slug: "array" },
+        { name: "Hash Table", slug: "hash-table" },
+      ],
+      folderName: "1-TwoSum",
+    },
+  ]);
+  assert.equal(store.leetcode_tracker_pending_index_entries, undefined);
+
+  // 5. Subsequent unrelated update must NOT roll back two-sum
+  await githubService.updateRootReadmeIndex([
+    {
+      titleSlug: "add-two-numbers",
+      questionFrontendId: "2",
+      problemTitle: "Add Two Numbers",
+      difficulty: "Medium",
+      topicTags: [{ name: "Linked List", slug: "linked-list" }],
+      folderName: "2-AddTwoNumbers",
+    },
+  ]);
+  const readmeAfterUnrelated = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(readmeAfterUnrelated.includes("./1-TwoSum/"));
+  assert.ok(!readmeAfterUnrelated.includes("./1-OldPath/"));
+  assert.ok(readmeAfterUnrelated.includes("### Hash Table"));
+
+  // 3. Pending key id:1 (no titleSlug) is cleared when incoming titleSlug entry with ID 1 succeeds
+  store.leetcode_tracker_pending_index_entries = [
+    {
+      key: "id:1",
+      titleSlug: "",
+      questionFrontendId: "1",
+      title: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [],
+      relativePath: "./1-Legacy/",
+      _pendingId: "stale-id-1",
+    },
+  ];
+  await githubService.updateRootReadmeIndex([
+    {
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [
+        { name: "Array", slug: "array" },
+        { name: "Hash Table", slug: "hash-table" },
+      ],
+      folderName: "1-TwoSum",
+    },
+  ]);
+  assert.equal(store.leetcode_tracker_pending_index_entries, undefined);
+
+  // 6. A genuinely newer same-problem pending update arriving during an earlier in-flight operation is preserved
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return jsonResponse(200, repoFiles.get("README.md"));
+    }
+    if (method === "PUT") {
+      // Simulate concurrent newer update for two-sum arriving in storage while PUT is in flight
+      store.leetcode_tracker_pending_index_entries = [
+        {
+          key: "two-sum",
+          titleSlug: "two-sum",
+          questionFrontendId: "1",
+          title: "Two Sum",
+          difficulty: "Easy",
+          topicTags: [
+            { name: "Array", slug: "array" },
+            { name: "Hash Table", slug: "hash-table" },
+            { name: "Two Pointers", slug: "two-pointers" },
+          ],
+          relativePath: "./1-NewestPath/",
+          _pendingId: "concurrent-newer-id",
+        },
+      ];
+      const body = JSON.parse(options.body);
+      repoFiles.set("README.md", { content: body.content, sha: "sha-concurrent" });
+      return jsonResponse(200, {});
+    }
+  };
+
+  await githubService.updateRootReadmeIndex([
+    {
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      folderName: "1-TwoSum",
+    },
+  ]);
+
+  assert.equal(store.leetcode_tracker_pending_index_entries.length, 1);
+  assert.equal(
+    store.leetcode_tracker_pending_index_entries[0].relativePath,
+    "./1-NewestPath/"
+  );
+});
+
+test("bulk sync adopts existing legacy problem folder without creating canonical duplicate", async () => {
+  createMockChromeStorage();
+  const repoFiles = new Map([
+    [
+      "167-TwoSumII-InputArrayIsSorted/167-TwoSumII-InputArrayIsSorted.js",
+      { content: utf8ToBase64("// existing js"), sha: "legacy-js-sha" },
+    ],
+  ]);
+  let putCalls = 0;
+
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    const path = url.replace(
+      "https://api.github.com/repos/testuser/leetcode-solutions/contents/",
+      ""
+    );
+    if (method === "GET") {
+      if (path === "167-TwoSumII-InputArrayIsSorted") {
+        return jsonResponse(200, [{ name: "167-TwoSumII-InputArrayIsSorted.js" }]);
+      }
+      return repoFiles.has(path)
+        ? jsonResponse(200, repoFiles.get(path))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      putCalls++;
+      const body = JSON.parse(options.body);
+      const isNew = !repoFiles.has(path);
+      repoFiles.set(path, { content: body.content, sha: `sha-${putCalls}` });
+      return jsonResponse(isNew ? 201 : 200, {});
+    }
+  };
+
+  const makeSyncService = () => {
+    const svc = new SyncService();
+    svc.sleep = async () => {};
+    svc.leetcodeService.getSolvedProblems = async () => [
+      {
+        stat: {
+          question__title_slug: "two-sum-ii-input-array-is-sorted",
+          question__title: "Two Sum II - Input Array Is Sorted",
+        },
+        difficulty: { level: 2 },
+      },
+    ];
+    svc.leetcodeService.getSubmissionsByLanguage = async () => ({
+      javascript: {
+        questionId: "167",
+        questionFrontendId: "167",
+        title: "TwoSumIiInputArrayIsSorted",
+        problemTitle: "Two Sum II - Input Array Is Sorted",
+        titleSlug: "two-sum-ii-input-array-is-sorted",
+        difficulty: "Medium",
+        topicTags: [{ tagId: "1", slug: "array", name: "Array" }],
+        content: "<p>Sorted array</p>",
+        code: "var twoSum = function() {};",
+        lang: "javascript",
+      },
+      python3: {
+        questionId: "167",
+        questionFrontendId: "167",
+        title: "TwoSumIiInputArrayIsSorted",
+        problemTitle: "Two Sum II - Input Array Is Sorted",
+        titleSlug: "two-sum-ii-input-array-is-sorted",
+        difficulty: "Medium",
+        topicTags: [{ tagId: "1", slug: "array", name: "Array" }],
+        content: "<p>Sorted array</p>",
+        code: "class Solution: pass",
+        lang: "python3",
+      },
+    });
+    return svc;
+  };
+
+  const firstRun = await makeSyncService().startSync();
+  assert.equal(firstRun.success, true);
+  assert.ok(
+    repoFiles.has("167-TwoSumII-InputArrayIsSorted/167-TwoSumII-InputArrayIsSorted.py")
+  );
+  assert.ok(
+    repoFiles.has("167-TwoSumII-InputArrayIsSorted/README.md")
+  );
+  assert.ok(
+    !repoFiles.has("167-TwoSumIiInputArrayIsSorted/167-TwoSumIiInputArrayIsSorted.js")
+  );
+  assert.ok(
+    !repoFiles.has("167-TwoSumIiInputArrayIsSorted/167-TwoSumIiInputArrayIsSorted.py")
+  );
+
+  const readmeText = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(readmeText.includes("./167-TwoSumII-InputArrayIsSorted/"));
+  assert.ok(!readmeText.includes("./167-TwoSumIiInputArrayIsSorted/"));
+
+  // Second run must remain completely idempotent (0 PUT calls)
+  const putsBeforeSecond = putCalls;
+  const secondRun = await makeSyncService().startSync();
+  assert.equal(secondRun.success, true);
+  assert.equal(putCalls, putsBeforeSecond);
+});
+
+test("Problem.ensureMetadata does not clear newer navigation promise and parses query/fragment URLs consistently", async () => {
+  let resolveA;
+  let resolveB;
+  let fetchCount = 0;
+
+  global.fetch = () => {
+    fetchCount++;
+    if (fetchCount === 1) {
+      return new Promise((r) => {
+        resolveA = () =>
+          r(
+            jsonResponse(200, {
+              data: {
+                question: {
+                  questionId: "1",
+                  questionFrontendId: "1",
+                  title: "Two Sum",
+                  titleSlug: "two-sum",
+                  difficulty: "Easy",
+                  topicTags: [{ name: "Array", slug: "array" }],
+                },
+              },
+            })
+          );
+      });
+    }
+    return new Promise((r) => {
+      resolveB = () =>
+        r(
+          jsonResponse(200, {
+            data: {
+              question: {
+                questionId: "2",
+                questionFrontendId: "2",
+                title: "Add Two Numbers",
+                titleSlug: "add-two-numbers",
+                difficulty: "Medium",
+                topicTags: [{ name: "Linked List", slug: "linked-list" }],
+              },
+            },
+          })
+        );
+    });
+  };
+
+  class NoopObserver {
+    observe() {}
+    disconnect() {}
+  }
+  const origMO = global.MutationObserver;
+  const origDoc = global.document;
+  global.MutationObserver = NoopObserver;
+  global.document = {
+    body: { appendChild() {}, removeChild() {}, contains: () => false },
+    createElement: () => ({ style: {} }),
+  };
+
+  try {
+    const problem = new Problem();
+
+    // Priority 5: URL with query parameters parses consistently
+    global.window = {
+      location: { href: "https://leetcode.com/problems/two-sum?envType=daily" },
+    };
+    const descUrl = problem.getDescriptionUrl();
+    assert.equal(problem.titleSlug, "two-sum");
+    assert.equal(problem.problemUrl, "/problems/two-sum/");
+    assert.equal(descUrl, "https://leetcode.com/problems/two-sum/description/");
+
+    // Priority 4: Navigation A starts ensureMetadata, then Navigation B starts before A resolves
+    problem.loadProblemFromDOM();
+    const promiseA = problem.ensureMetadata();
+
+    global.window = {
+      location: { href: "https://leetcode.com/problems/add-two-numbers/" },
+    };
+    problem.loadProblemFromDOM();
+    const promiseB1 = problem.ensureMetadata();
+    const activePromiseB = problem.metadataPromise;
+
+    // Navigation A resolves first; it must NOT clear Navigation B's metadataPromise
+    resolveA();
+    await promiseA;
+    assert.equal(problem.metadataPromise, activePromiseB);
+
+    // Concurrent ensureMetadata during Navigation B reuses B's in-flight promise (no 3rd fetch)
+    const promiseB2 = problem.ensureMetadata();
+    assert.equal(fetchCount, 2);
+
+    resolveB();
+    await Promise.all([promiseB1, promiseB2]);
+    assert.equal(problem.titleSlug, "add-two-numbers");
+    assert.equal(problem.metadataLoaded, true);
+    assert.equal(problem.metadataPromise, null);
+  } finally {
+    global.MutationObserver = origMO;
+    global.document = origDoc;
+    delete global.window;
+  }
+});
+
+test("delayed stale pending write with new _pendingId never rolls back on PUT success or failure", async () => {
+  const store = createMockChromeStorage();
+  const repoFiles = new Map();
+  let shouldFailPut = false;
+
+  const injectDelayedStalePending = () => {
+    store.leetcode_tracker_pending_index_entries = [
+      {
+        key: "two-sum",
+        titleSlug: "two-sum",
+        questionFrontendId: "1",
+        title: "Two Sum",
+        difficulty: "Easy",
+        topicTags: [{ name: "Array", slug: "array" }],
+        relativePath: "./1-OldPath/",
+        _pendingId: "delayed-fresh-looking-pending-id",
+        _rev: 1,
+      },
+    ];
+  };
+
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return repoFiles.has("README.md")
+        ? jsonResponse(200, repoFiles.get("README.md"))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      injectDelayedStalePending();
+      if (shouldFailPut) {
+        return jsonResponse(500, { message: "Server Error" });
+      }
+      const body = JSON.parse(options.body);
+      repoFiles.set("README.md", {
+        content: body.content,
+        sha: `sha-${repoFiles.size + 1}`,
+      });
+      return jsonResponse(200, {});
+    }
+  };
+
+  const githubService = new GithubService();
+  await githubService.init();
+
+  // 1. Delayed stale write during failed PUT must NOT replace newer _rev: 2 entry
+  store.leetcode_tracker_pending_index_entries = [
+    {
+      key: "two-sum",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      title: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      relativePath: "./1-OldPath/",
+      _pendingId: "orig-stale-id",
+      _rev: 1,
+    },
+  ];
+  shouldFailPut = true;
+  await assert.rejects(() =>
+    githubService.updateRootReadmeIndex([
+      {
+        titleSlug: "two-sum",
+        questionFrontendId: "1",
+        problemTitle: "Two Sum",
+        difficulty: "Easy",
+        topicTags: [
+          { name: "Array", slug: "array" },
+          { name: "Hash Table", slug: "hash-table" },
+        ],
+        folderName: "1-NewPath",
+        _rev: 2,
+      },
+    ])
+  );
+  assert.equal(store.leetcode_tracker_pending_index_entries.length, 1);
+  assert.equal(store.leetcode_tracker_pending_index_entries[0].relativePath, "./1-NewPath/");
+  assert.equal(store.leetcode_tracker_pending_index_entries[0].topicTags.length, 2);
+
+  // 2. Delayed stale write during successful PUT must be cleared, not retained
+  shouldFailPut = false;
+  await githubService.updateRootReadmeIndex([
+    {
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [
+        { name: "Array", slug: "array" },
+        { name: "Hash Table", slug: "hash-table" },
+      ],
+      folderName: "1-NewPath",
+      _rev: 2,
+    },
+  ]);
+  assert.equal(store.leetcode_tracker_pending_index_entries, undefined);
+
+  // 3. Subsequent unrelated update must preserve ./1-NewPath/ and Hash Table
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return jsonResponse(200, repoFiles.get("README.md"));
+    }
+    const body = JSON.parse(options.body);
+    repoFiles.set("README.md", { content: body.content, sha: "sha-unrelated" });
+    return jsonResponse(200, {});
+  };
+  await githubService.updateRootReadmeIndex([
+    {
+      titleSlug: "add-two-numbers",
+      questionFrontendId: "2",
+      problemTitle: "Add Two Numbers",
+      difficulty: "Medium",
+      topicTags: [{ name: "Linked List", slug: "linked-list" }],
+      folderName: "2-AddTwoNumbers",
+    },
+  ]);
+  const readmeText = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(readmeText.includes("./1-NewPath/"));
+  assert.ok(!readmeText.includes("./1-OldPath/"));
+  assert.ok(readmeText.includes("### Hash Table"));
+});
+
+test("genuinely newer entry arriving during failed PUT wins, and concurrent different problems serialize cleanly", async () => {
+  const store = createMockChromeStorage();
+  const repoFiles = new Map();
+
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return repoFiles.has("README.md")
+        ? jsonResponse(200, repoFiles.get("README.md"))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      // Inject genuinely newer _rev: 5 update during failed PUT for _rev: 2
+      store.leetcode_tracker_pending_index_entries = [
+        {
+          key: "two-sum",
+          titleSlug: "two-sum",
+          questionFrontendId: "1",
+          title: "Two Sum",
+          difficulty: "Easy",
+          topicTags: [
+            { name: "Array", slug: "array" },
+            { name: "Two Pointers", slug: "two-pointers" },
+          ],
+          relativePath: "./1-NewestPath/",
+          _rev: 5,
+        },
+      ];
+      return jsonResponse(500, { message: "Server Error" });
+    }
+  };
+
+  const githubService = new GithubService();
+  await githubService.init();
+
+  await assert.rejects(() =>
+    githubService.updateRootReadmeIndex([
+      {
+        titleSlug: "two-sum",
+        questionFrontendId: "1",
+        problemTitle: "Two Sum",
+        difficulty: "Easy",
+        topicTags: [{ name: "Array", slug: "array" }],
+        folderName: "1-NewPath",
+        _rev: 2,
+      },
+    ])
+  );
+  assert.equal(store.leetcode_tracker_pending_index_entries.length, 1);
+  assert.equal(
+    store.leetcode_tracker_pending_index_entries[0].relativePath,
+    "./1-NewestPath/"
+  );
+
+  // Concurrent updates for two different problems serialize via readmeWriteQueue
+  store.leetcode_tracker_pending_index_entries = [];
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return repoFiles.has("README.md")
+        ? jsonResponse(200, repoFiles.get("README.md"))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      const body = JSON.parse(options.body);
+      repoFiles.set("README.md", {
+        content: body.content,
+        sha: `sha-${repoFiles.size + 1}`,
+      });
+      return jsonResponse(200, {});
+    }
+  };
+
+  const svcA = new GithubService();
+  const svcB = new GithubService();
+  await Promise.all([
+    svcA.updateRootReadmeIndex([
+      {
+        titleSlug: "two-sum",
+        questionFrontendId: "1",
+        problemTitle: "Two Sum",
+        difficulty: "Easy",
+        topicTags: [{ name: "Array", slug: "array" }],
+        folderName: "1-TwoSum",
+      },
+    ]),
+    svcB.updateRootReadmeIndex([
+      {
+        titleSlug: "3sum",
+        questionFrontendId: "15",
+        problemTitle: "3Sum",
+        difficulty: "Medium",
+        topicTags: [{ name: "Two Pointers", slug: "two-pointers" }],
+        folderName: "15-3Sum",
+      },
+    ]),
+  ]);
+
+  const readmeText = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(readmeText.includes("1. Two Sum"));
+  assert.ok(readmeText.includes("15. 3Sum"));
+});
+
+test("background messaging failure in content script does not start a competing README writer and preserves pending retry", async () => {
+  const store = createMockChromeStorage();
+  const repoFiles = new Map();
+  let readmeFetchAttempted = false;
+
+  global.window = { location: { href: "https://leetcode.com/problems/two-sum/" } };
+  global.document = {};
+  global.chrome.runtime.sendMessage = (_msg, cb) => {
+    global.chrome.runtime.lastError = { message: "Receiving end does not exist" };
+    cb(undefined);
+    delete global.chrome.runtime.lastError;
+  };
+
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    const path = url.replace(
+      "https://api.github.com/repos/testuser/leetcode-solutions/contents/",
+      ""
+    );
+    if (path === "README.md") {
+      readmeFetchAttempted = true;
+      return jsonResponse(500, { message: "Should not be called from content script" });
+    }
+    if (method === "GET") {
+      return repoFiles.has(path)
+        ? jsonResponse(200, repoFiles.get(path))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      const body = JSON.parse(options.body);
+      repoFiles.set(path, { content: body.content, sha: "sha-sol" });
+      return jsonResponse(201, {});
+    }
+  };
+
+  try {
+    const githubService = new GithubService();
+    const res = await githubService.submitToGitHub(makeProblem());
+    assert.equal(res.solutionSynced, true);
+    assert.equal(res.indexUpdated, false);
+    assert.ok(res.indexError.includes("Receiving end does not exist"));
+    assert.equal(readmeFetchAttempted, false);
+    assert.equal(store.leetcode_tracker_pending_index_entries.length, 1);
+    assert.equal(store.leetcode_tracker_pending_index_entries[0].titleSlug, "two-sum");
+  } finally {
+    delete global.window;
+    delete global.document;
+  }
 });

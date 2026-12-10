@@ -3,7 +3,10 @@ import GithubService from "./github-service.js";
 import Problem from "../models/problem.js";
 import LanguageUtils from "../utils/language-utils.js";
 import ReadmeUtils from "../utils/readme-utils.js";
-import { buildProblemFolderSlug } from "../utils/topic-index-utils.js";
+import {
+  buildProblemFolderSlug,
+  formatLegacyProblemFolderName,
+} from "../utils/topic-index-utils.js";
 
 /**
  * Service responsible for synchronizing LeetCode solutions with GitHub repository.
@@ -405,6 +408,7 @@ export default class SyncService {
       let readme = "";
       let lastProblemObj = null;
       let anySolutionConfirmed = false;
+      let resolvedFolderSlug = null;
 
       for (const lang in submissionsByLanguage) {
         const submission = submissionsByLanguage[lang];
@@ -416,13 +420,21 @@ export default class SyncService {
           submission.questionFrontendId || submission.questionId;
         problemObj.titleSlug = submission.titleSlug || titleSlug;
         problemObj.questionFrontendId = questionNumber;
-        problemObj.slug = buildProblemFolderSlug(
+        problemObj.problemTitle =
+          submission.problemTitle || problem.stat?.question__title || "";
+        const canonicalSlug = buildProblemFolderSlug(
           questionNumber,
           problemObj.titleSlug,
           `${questionNumber}-${submission.title}`
         );
-        problemObj.problemTitle =
-          submission.problemTitle || problem.stat?.question__title || "";
+        const legacySlug =
+          questionNumber && problemObj.problemTitle
+            ? formatLegacyProblemFolderName(
+                `${questionNumber}. ${problemObj.problemTitle}`
+              )
+            : "";
+        problemObj.legacySlug = legacySlug;
+        problemObj.slug = resolvedFolderSlug || canonicalSlug;
         problemObj.topicTags = Array.isArray(submission.topicTags)
           ? submission.topicTags
           : [];
@@ -450,6 +462,11 @@ export default class SyncService {
           githubService.problem = problemObj;
 
           await githubService.init();
+          if (!resolvedFolderSlug) {
+            resolvedFolderSlug = await githubService.resolveExistingFolderSlug();
+          }
+          problemObj.slug = resolvedFolderSlug;
+
           const fileExists = await githubService.checkFileExistence(true);
 
           if (!fileExists) {
