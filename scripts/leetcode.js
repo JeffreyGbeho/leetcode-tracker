@@ -100,14 +100,28 @@
         }
 
         const userComment = isCommentEnabled ? await this.showCommentPopup() : "";
+        await this.problem.ensureMetadata();
         this.problem.extractLanguageFromDOM();
         this.problem.extractCodeFromDOM();
         try {
-          await this.githubService.submitToGitHub(this.problem, userComment);
-          this.showToast(
-            `Problem ${this.problem.slug || ""} synced successfully`,
-            "success"
+          const result = await this.githubService.submitToGitHub(
+            this.problem,
+            userComment
           );
+          if (result && result.solutionSynced && !result.indexUpdated) {
+            const indexMsg = result.indexError
+              ? result.indexError.split("\n")[0].slice(0, 100)
+              : "Index update failed";
+            this.showToast(
+              `Problem ${this.problem.slug || ""} synced, but topic index update failed: ${indexMsg}`,
+              "error"
+            );
+          } else {
+            this.showToast(
+              `Problem ${this.problem.slug || ""} synced successfully`,
+              "success"
+            );
+          }
         } catch (error) {
           const message = (error && error.message) ? error.message.split("\n")[0].slice(0, 140) : "Unknown error";
           this.showToast(

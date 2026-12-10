@@ -1,10 +1,15 @@
 import LanguageUtils from "../utils/language-utils.js";
+import LeetCodeService from "../services/leetcode-service.js";
 
 export default class Problem {
   constructor() {
     this.slug = "";
+    this.titleSlug = "";
+    this.questionFrontendId = "";
+    this.problemTitle = "";
     this.difficulty = "";
     this.description = "";
+    this.topicTags = [];
     this.problemUrl = "";
     this.code = "";
     this.language = {};
@@ -19,8 +24,12 @@ export default class Problem {
    */
   loadProblemFromDOM() {
     this.slug = "";
+    this.titleSlug = "";
+    this.questionFrontendId = "";
+    this.problemTitle = "";
     this.difficulty = "";
     this.description = "";
+    this.topicTags = [];
 
     const url = this.getDescriptionUrl();
 
@@ -28,7 +37,54 @@ export default class Problem {
       return Promise.resolve();
     }
 
-    return this.extractProblemInfos(url);
+    const token = this.loadToken + 1;
+    const domPromise = this.extractProblemInfos(url);
+    const graphqlPromise = this.fetchGraphQLMetadata(this.titleSlug, token);
+
+    return Promise.all([domPromise, graphqlPromise]).then(() => undefined);
+  }
+
+  async fetchGraphQLMetadata(titleSlug, expectedToken = this.loadToken) {
+    if (!titleSlug) {
+      return null;
+    }
+
+    const leetcodeService = new LeetCodeService();
+    const metadata = await leetcodeService.fetchQuestionMetadata(titleSlug);
+
+    if (!metadata || expectedToken !== this.loadToken) {
+      return null;
+    }
+
+    if (metadata.questionFrontendId) {
+      this.questionFrontendId = metadata.questionFrontendId;
+    }
+    if (metadata.title) {
+      this.problemTitle = metadata.title;
+    }
+    if (metadata.titleSlug) {
+      this.titleSlug = metadata.titleSlug;
+    }
+    if (metadata.difficulty && !this.difficulty) {
+      this.difficulty = metadata.difficulty;
+    }
+    if (Array.isArray(metadata.topicTags) && metadata.topicTags.length > 0) {
+      this.topicTags = metadata.topicTags;
+    }
+
+    return metadata;
+  }
+
+  async ensureMetadata() {
+    if (!this.titleSlug) {
+      this.getDescriptionUrl();
+    }
+    if (
+      this.titleSlug &&
+      (!this.questionFrontendId || !this.problemTitle || this.topicTags.length === 0)
+    ) {
+      await this.fetchGraphQLMetadata(this.titleSlug, this.loadToken);
+    }
   }
 
   getDescriptionUrl() {
@@ -39,6 +95,7 @@ export default class Problem {
         .replace("https://leetcode.com/problems/", "")
         .split("/")[0];
 
+      this.titleSlug = problemName;
       this.problemUrl = `/problems/${problemName}/`;
       return `https://leetcode.com/problems/${problemName}/description/`;
     }

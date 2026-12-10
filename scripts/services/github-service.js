@@ -1,4 +1,15 @@
 import ConfigurationService from "./configuration-service.js";
+import {
+  utf8ToBase64,
+  base64ToUtf8,
+  normalizeProblemEntry,
+  parseManagedIndex,
+  mergeIndexEntries,
+  mergeReadmeContent,
+} from "../utils/topic-index-utils.js";
+
+const PENDING_INDEX_STORAGE_KEY = "leetcode_tracker_pending_index_entries";
+let readmeWriteQueue = Promise.resolve();
 
 /**
  * Service for managing GitHub repository operations for LeetCode problem synchronization.
@@ -75,9 +86,10 @@ export default class GithubService {
 
     try {
       const fileExists = await this.checkFileExistence();
+      let solutionSynced = false;
 
       if (fileExists && !this.syncMultipleSubmissionsSettingEnabled) {
-        const currentContent = atob(fileExists.content);
+        const currentContent = this.base64ToUtf8(fileExists.content);
         const newContent = this.getFormattedCode();
         const result = await this.configurationService.getChromeStorageConfig([
           "leetcode_tracker_code_submit",
@@ -90,12 +102,31 @@ export default class GithubService {
 
         // Skip update if setting is enabled and content hasn't changed
         if (skipDuplicates && contentIsSame) {
-          return;
+          return { solutionSynced: false, skipped: true, indexUpdated: false };
         }
 
         await this.updateFile(fileExists);
+        solutionSynced = true;
       } else {
-        await this.createFile();
+        const createResult = await this.createFile();
+        solutionSynced = Boolean(createResult && createResult.ok);
+      }
+
+      if (!solutionSynced) {
+        return { solutionSynced: false, skipped: false, indexUpdated: false };
+      }
+
+      const entry = this.buildIndexEntry();
+      try {
+        await this.updateRootReadmeIndex(entry ? [entry] : []);
+        return { solutionSynced: true, skipped: false, indexUpdated: true };
+      } catch (indexError) {
+        return {
+          solutionSynced: true,
+          skipped: false,
+          indexUpdated: false,
+          indexError: indexError.message,
+        };
       }
     } finally {
       this.submissionInProgress = false;
@@ -442,11 +473,197 @@ export default class GithubService {
    * @returns {string} Base64 encoded string
    */
   utf8ToBase64(str) {
-    return btoa(
-      encodeURIComponent(str).replace(/%([0-9A-F]{2})/g, (match, p1) =>
-        String.fromCharCode("0x" + p1)
-      )
-    );
+    return utf8ToBase64(str);
+  }
+
+  base64ToUtf8(base64) {
+    return base64ToUtf8(base64);
+  }
+
+  getSanitizedSlug() {
+    let sanitizedSlug = this.problem?.slug || "";
+    sanitizedSlug = sanitizedSlug.trim().replace(/^\/+|\/+$/g, "");
+    sanitizedSlug = sanitizedSlug.replace(/\/+/g, "/");
+    if (!sanitizedSlug || sanitizedSlug === "/" || sanitizedSlug === "-") {
+      sanitizedSlug = `problem-${Date.now()}`;
+    }
+    return sanitizedSlug;
+  }
+
+  buildIndexEntry(problem = this.problem) {
+    if (!problem) {
+      return null;
+    }
+    return normalizeProblemEntry({
+      titleSlug: problem.titleSlug,
+      questionFrontendId: problem.questionFrontendId || problem.questionId,
+      problemTitle: problem.problemTitle || problem.title,
+      difficulty: problem.difficulty,
+      topicTags: problem.topicTags,
+      folderName: problem.slug || this.getSanitizedSlug(),
+      subfolder: this.userConfig?.leetcode_tracker_subfolder || "",
+    });
+  }
+
+  buildRootReadmeUrl() {
+    return `${this.dataConfig.REPOSITORY_URL}${this.userConfig.leetcode_tracker_username}/${this.userConfig.leetcode_tracker_repo}/contents/README.md`;
+  }
+
+  async getPendingIndexEntries() {
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage?.local) {
+        const data = await chrome.storage.local.get(PENDING_INDEX_STORAGE_KEY);
+        return Array.isArray(data?.[PENDING_INDEX_STORAGE_KEY])
+          ? data[PENDING_INDEX_STORAGE_KEY]
+          : [];
+      }
+    } catch (_) {
+      // Ignore storage read errors
+    }
+    return [];
+  }
+
+  async savePendingIndexEntries(entries) {
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage?.local) {
+        await chrome.storage.local.set({
+          [PENDING_INDEX_STORAGE_KEY]: entries,
+        });
+      }
+    } catch (_) {
+      // Ignore storage write errors
+    }
+  }
+
+  async clearPendingIndexEntries() {
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage?.local) {
+        await chrome.storage.local.remove(PENDING_INDEX_STORAGE_KEY);
+      }
+    } catch (_) {
+      // Ignore storage remove errors
+    }
+  }
+
+  isNonRetryableReadmeStatus(status) {
+    return status === 401 || status === 403 || status === 429;
+  }
+
+  isShaConflictResponse(status, errorData) {
+    if (status === 409) {
+      return true;
+    }
+    if (status === 422) {
+      const msg = String(errorData?.message || "").toLowerCase();
+      return (
+        msg.includes("sha") ||
+        msg.includes("does not match") ||
+        msg.includes("is at ")
+      );
+    }
+    return false;
+  }
+
+  /**
+   * Update the root README.md topic-wise index in the configured GitHub repository.
+   * Serialized to prevent concurrent writes, with bounded SHA-conflict retries
+   * and pending-entry persistence on failure.
+   *
+   * @param {Array<Object>} incomingEntries - Newly synced problem entries
+   * @param {Object} [options] - Optional settings
+   * @param {number} [options.maxRetries=3] - Max retries on SHA conflict
+   * @returns {Promise<Object>} Result metadata
+   */
+  async updateRootReadmeIndex(incomingEntries = [], { maxRetries = 3 } = {}) {
+    const run = async () => {
+      if (!this.userConfig || !this.dataConfig) {
+        await this.init();
+      }
+      if (!this.configurationService.isConfigValid(this.userConfig)) {
+        throw new Error("Invalid GitHub configuration for README index update");
+      }
+
+      const pendingEntries = await this.getPendingIndexEntries();
+      const allIncoming = mergeIndexEntries(pendingEntries, incomingEntries);
+
+      if (allIncoming.length === 0) {
+        return { updated: false, skipped: true };
+      }
+
+      const url = this.buildRootReadmeUrl();
+
+      try {
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+          const getResponse = await this.fetchWithAuth(url, "GET");
+
+          let existingContent = null;
+          let sha = null;
+
+          if (getResponse.status === 404) {
+            existingContent = null;
+          } else if (getResponse.ok) {
+            const data = await getResponse.json();
+            existingContent = this.base64ToUtf8(data.content || "");
+            sha = data.sha || null;
+          } else {
+            const errData = await getResponse.json().catch(() => ({}));
+            throw new Error(
+              `Failed to fetch root README: ${getResponse.status} - ${
+                errData.message || "Unknown error"
+              }`
+            );
+          }
+
+          const existingEntries = parseManagedIndex(existingContent || "");
+          const mergedEntries = mergeIndexEntries(existingEntries, allIncoming);
+          const nextReadme = mergeReadmeContent(existingContent, mergedEntries);
+
+          if (existingContent !== null && nextReadme === existingContent) {
+            await this.clearPendingIndexEntries();
+            return { updated: false, upToDate: true };
+          }
+
+          const putBody = {
+            message:
+              existingContent === null
+                ? "Create LeetCode topic index README"
+                : "Update LeetCode topic index",
+            content: this.utf8ToBase64(nextReadme),
+            ...(sha ? { sha } : {}),
+          };
+
+          const putResponse = await this.fetchWithAuth(url, "PUT", putBody);
+
+          if (putResponse.ok) {
+            await this.clearPendingIndexEntries();
+            return { updated: true };
+          }
+
+          const errorData = await putResponse.json().catch(() => ({}));
+
+          if (
+            !this.isNonRetryableReadmeStatus(putResponse.status) &&
+            this.isShaConflictResponse(putResponse.status, errorData) &&
+            attempt < maxRetries
+          ) {
+            continue;
+          }
+
+          throw new Error(
+            `Failed to update root README: ${putResponse.status} - ${
+              errorData.message || "Unknown error"
+            }`
+          );
+        }
+      } catch (error) {
+        await this.savePendingIndexEntries(allIncoming);
+        throw error;
+      }
+    };
+
+    const nextTask = readmeWriteQueue.then(run, run);
+    readmeWriteQueue = nextTask.catch(() => {});
+    return nextTask;
   }
 
   /**

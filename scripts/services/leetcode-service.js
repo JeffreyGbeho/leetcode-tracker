@@ -382,6 +382,11 @@ export default class LeetCodeService {
           problemTitle: details.question.title,
           titleSlug: details.question.titleSlug,
           difficulty: details.question.difficulty,
+          topicTags: Array.isArray(details.topicTags)
+            ? details.topicTags
+            : Array.isArray(details.question?.topicTags)
+              ? details.question.topicTags
+              : [],
           // Null for premium problems when the user has no active subscription.
           content: details.question.content,
           status_display: "Accepted",
@@ -399,6 +404,66 @@ export default class LeetCodeService {
       return result;
     } catch (error) {
       throw error;
+    }
+  }
+
+  /**
+   * Fetch question metadata (including official topic tags) from LeetCode GraphQL.
+   * Safe for live-submission enrichment: returns null on network/API failures.
+   *
+   * @param {string} titleSlug - LeetCode problem titleSlug
+   * @returns {Promise<Object|null>} Question metadata or null
+   */
+  async fetchQuestionMetadata(titleSlug) {
+    if (!titleSlug || typeof fetch !== "function") {
+      return null;
+    }
+
+    try {
+      const response = await fetch("https://leetcode.com/graphql", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          query: `
+            query questionData($titleSlug: String!) {
+              question(titleSlug: $titleSlug) {
+                questionId
+                questionFrontendId
+                title
+                titleSlug
+                difficulty
+                topicTags {
+                  name
+                  slug
+                }
+              }
+            }
+          `,
+          variables: { titleSlug },
+        }),
+      });
+
+      if (!response.ok) {
+        return null;
+      }
+
+      const data = await response.json();
+      const question = data?.data?.question;
+      if (!question) {
+        return null;
+      }
+
+      return {
+        questionId: question.questionId || "",
+        questionFrontendId: question.questionFrontendId || "",
+        title: question.title || "",
+        titleSlug: question.titleSlug || titleSlug,
+        difficulty: question.difficulty || "",
+        topicTags: Array.isArray(question.topicTags) ? question.topicTags : [],
+      };
+    } catch (_) {
+      return null;
     }
   }
 
