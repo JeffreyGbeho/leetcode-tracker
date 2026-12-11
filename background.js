@@ -257,14 +257,11 @@ class LeetCodeTrackerController {
         },
         authCompleted: async () => {
           try {
-            if (typeof chrome.tabs?.create === "function") {
-              await chrome.tabs.create({
-                url: chrome.runtime.getURL("popup.html"),
-                active: true,
-              });
+            if (typeof chrome.action?.openPopup === "function") {
+              await chrome.action.openPopup();
             }
           } catch (_) {
-            // Ignore tab creation errors
+            // Ignore if popup cannot be opened programmatically
           }
           sendResponse({ success: true });
         },

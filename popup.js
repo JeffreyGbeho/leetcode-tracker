@@ -227,15 +227,25 @@ class PopupManager {
 
     if (chrome.storage?.onChanged) {
       chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== "local") {
+          return;
+        }
         if (
-          area === "local" &&
-          (changes.leetcode_tracker_token ||
-            changes.leetcode_tracker_username ||
-            changes.leetcode_tracker_repo ||
-            changes.leetcode_tracker_mode ||
-            changes.leetcode_tracker_subfolder)
+          changes.leetcode_tracker_token ||
+          changes.leetcode_tracker_username ||
+          changes.leetcode_tracker_repo ||
+          changes.leetcode_tracker_mode ||
+          changes.leetcode_tracker_subfolder
         ) {
           this.checkAuthStatus();
+        }
+        if (
+          changes.leetcode_tracker_sync_in_progress ||
+          changes.leetcode_tracker_last_sync_status ||
+          changes.leetcode_tracker_last_sync_message ||
+          changes.leetcode_tracker_last_sync_date
+        ) {
+          this.updateSyncStatus();
         }
       });
     }
