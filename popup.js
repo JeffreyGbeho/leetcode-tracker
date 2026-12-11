@@ -224,6 +224,21 @@ class PopupManager {
         this.updateStatsDisplay(message.data);
       }
     });
+
+    if (chrome.storage?.onChanged) {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (
+          area === "local" &&
+          (changes.leetcode_tracker_token ||
+            changes.leetcode_tracker_username ||
+            changes.leetcode_tracker_repo ||
+            changes.leetcode_tracker_mode ||
+            changes.leetcode_tracker_subfolder)
+        ) {
+          this.checkAuthStatus();
+        }
+      });
+    }
   }
 
   /**
@@ -381,13 +396,16 @@ class PopupManager {
       "leetcode_tracker_repo",
     ]);
 
-    if (!result.leetcode_tracker_token || !result.leetcode_tracker_username) {
-      DOM.authenticate.style.display = "block";
-    } else if (!result.leetcode_tracker_repo || !result.leetcode_tracker_mode) {
-      DOM.hookRepo.style.display = "block";
-    } else {
-      DOM.authenticated.style.display = "block";
-    }
+    const isAuthed = Boolean(
+      result.leetcode_tracker_token && result.leetcode_tracker_username
+    );
+    const hasRepo = Boolean(
+      result.leetcode_tracker_repo && result.leetcode_tracker_mode
+    );
+
+    DOM.authenticate.style.display = !isAuthed ? "block" : "none";
+    DOM.hookRepo.style.display = isAuthed && !hasRepo ? "block" : "none";
+    DOM.authenticated.style.display = isAuthed && hasRepo ? "block" : "none";
 
     this.updateUserInfos();
   }
@@ -512,10 +530,15 @@ class PopupManager {
   async handleAuthentication() {
     try {
       const data = await chrome.runtime.sendMessage({ type: "getDataConfig" });
-      const url = `${data.URL}?client_id=${data.CLIENT_ID}&redirect_uri${
-        data.REDIRECT_URL
-      }&scope=${data.SCOPES.join(" ")}`;
-      chrome.tabs.create({ url, active: true });
+      const url = new URL(data.URL);
+      url.searchParams.set("client_id", data.CLIENT_ID);
+      if (data.REDIRECT_URL) {
+        url.searchParams.set("redirect_uri", data.REDIRECT_URL.trim());
+      }
+      if (Array.isArray(data.SCOPES) && data.SCOPES.length > 0) {
+        url.searchParams.set("scope", data.SCOPES.join(" "));
+      }
+      chrome.tabs.create({ url: url.toString(), active: true });
     } catch (error) {
       // Handle authentication errors gracefully
     }
@@ -606,6 +629,7 @@ class PopupManager {
 
       DOM.hookRepo.style.display = "none";
       DOM.authenticated.style.display = "block";
+      await this.updateUserInfos();
     } catch (error) {
       DOM.repoNameError.textContent = error.message;
     }
