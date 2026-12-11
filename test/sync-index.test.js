@@ -418,6 +418,7 @@ test("bulk synchronization performs one root README update, deduplicates languag
 });
 
 test("LeetCodeService retains topicTags in getSubmissionsByLanguage and fetches metadata via GraphQL", async () => {
+  let submissionDetailsCall = 0;
   global.fetch = async (url, options) => {
     const body = JSON.parse(options.body);
     if (body.query.includes("questionSubmissionList")) {
@@ -435,16 +436,49 @@ test("LeetCodeService retains topicTags in getSubmissionsByLanguage and fetches 
                 lang: "javascript",
                 timestamp: "1700000000",
               },
+              {
+                id: "1002",
+                title: "Two Sum",
+                titleSlug: "two-sum",
+                status: 10,
+                lang: "python3",
+                timestamp: "1700000001",
+              },
             ],
           },
         },
       });
     }
     if (body.query.includes("submissionDetails")) {
+      assert.match(body.query, /question\s*\{[\s\S]*?topicTags\s*\{/);
+      if (submissionDetailsCall === 0) {
+        submissionDetailsCall++;
+        return jsonResponse(200, {
+          data: {
+            submissionDetails: {
+              code: "var twoSum = function() {};",
+              timestamp: 1700000000,
+              question: {
+                questionId: "1",
+                questionFrontendId: "1",
+                title: "Two Sum",
+                titleSlug: "two-sum",
+                difficulty: "Easy",
+                content: "<p>Given...</p>",
+                topicTags: [
+                  { name: "Array", slug: "array" },
+                  { name: "Hash Table", slug: "hash-table" },
+                ],
+              },
+              topicTags: [],
+            },
+          },
+        });
+      }
       return jsonResponse(200, {
         data: {
           submissionDetails: {
-            code: "var twoSum = function() {};",
+            code: "var fallback = function() {};",
             timestamp: 1700000000,
             question: {
               questionId: "1",
@@ -454,10 +488,7 @@ test("LeetCodeService retains topicTags in getSubmissionsByLanguage and fetches 
               difficulty: "Easy",
               content: "<p>Given...</p>",
             },
-            topicTags: [
-              { tagId: "1", slug: "array", name: "Array" },
-              { tagId: "2", slug: "hash-table", name: "Hash Table" },
-            ],
+            topicTags: [{ tagId: "1", slug: "array", name: "Array" }],
           },
         },
       });
@@ -486,8 +517,11 @@ test("LeetCodeService retains topicTags in getSubmissionsByLanguage and fetches 
 
   const subs = await lc.getSubmissionsByLanguage("two-sum");
   assert.deepEqual(subs.javascript.topicTags, [
+    { name: "Array", slug: "array" },
+    { name: "Hash Table", slug: "hash-table" },
+  ]);
+  assert.deepEqual(subs.python3.topicTags, [
     { tagId: "1", slug: "array", name: "Array" },
-    { tagId: "2", slug: "hash-table", name: "Hash Table" },
   ]);
 
   const meta = await lc.fetchQuestionMetadata("two-sum");

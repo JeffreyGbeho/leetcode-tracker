@@ -301,6 +301,10 @@ export default class LeetCodeService {
       difficulty
       content
       hasFrontendPreview
+      topicTags {
+        name
+        slug
+      }
     }
     notes
     flagType
@@ -376,6 +380,13 @@ export default class LeetCodeService {
           continue;
         }
 
+        const questionTags = Array.isArray(details.question?.topicTags)
+          ? details.question.topicTags
+          : [];
+        const submissionTags = Array.isArray(details.topicTags)
+          ? details.topicTags
+          : [];
+
         result[lang] = {
           questionId: details.question.questionId,
           questionFrontendId: details.question.questionFrontendId,
@@ -384,11 +395,7 @@ export default class LeetCodeService {
           problemTitle: details.question.title,
           titleSlug: details.question.titleSlug,
           difficulty: details.question.difficulty,
-          topicTags: Array.isArray(details.topicTags)
-            ? details.topicTags
-            : Array.isArray(details.question?.topicTags)
-              ? details.question.topicTags
-              : [],
+          topicTags: questionTags.length > 0 ? questionTags : submissionTags,
           // Null for premium problems when the user has no active subscription.
           content: details.question.content,
           status_display: "Accepted",
