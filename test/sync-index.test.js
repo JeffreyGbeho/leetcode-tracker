@@ -7,6 +7,7 @@ import Problem from "../scripts/models/problem.js";
 import {
   utf8ToBase64,
   base64ToUtf8,
+  createSourceEventMeta,
   MANAGED_START,
   MANAGED_END,
 } from "../scripts/utils/topic-index-utils.js";
@@ -297,7 +298,7 @@ test("README update failure does not invalidate solution upload and persists pen
   assert.equal(firstResult.indexUpdated, false);
   assert.ok(firstResult.indexError.includes("401"));
   assert.ok(repoFiles.has("1-TwoSum/1-TwoSum.js"));
-  assert.equal(store.leetcode_tracker_pending_index_entries.length, 1);
+  assert.equal((await githubService.readPendingIndexEntries()).length, 1);
 
   // Now recover on a subsequent eligible submission
   failReadme = false;
@@ -314,7 +315,7 @@ test("README update failure does not invalidate solution upload and persists pen
 
   assert.equal(secondResult.solutionSynced, true);
   assert.equal(secondResult.indexUpdated, true);
-  assert.equal(store.leetcode_tracker_pending_index_entries, undefined);
+  assert.equal((await githubService.readPendingIndexEntries()).length, 0);
 
   const readmeText = base64ToUtf8(repoFiles.get("README.md").content);
   assert.ok(readmeText.includes("1. Two Sum"));
@@ -694,11 +695,14 @@ test("pending-entry persistence preserves concurrent updates on both failure and
   );
 
   // Both two-sum (failed) and three-sum (concurrently written) must be preserved
-  assert.equal(store.leetcode_tracker_pending_index_entries.length, 2);
+  const pendingAfterFailure = await githubService.readPendingIndexEntries();
+  assert.equal(pendingAfterFailure.length, 2);
 
   // Now succeed for two-sum while three-sum is concurrently written again;
   // selective clear must keep three-sum and remove two-sum.
-  store.leetcode_tracker_pending_index_entries = [];
+  for (const k of Object.keys(store)) {
+    if (k.startsWith("leetcode_tracker_pending_")) delete store[k];
+  }
   mode = "succeed-after-concurrent-write";
   const res = await githubService.updateRootReadmeIndex([
     {
@@ -712,8 +716,9 @@ test("pending-entry persistence preserves concurrent updates on both failure and
   ]);
 
   assert.equal(res.updated, true);
-  assert.equal(store.leetcode_tracker_pending_index_entries.length, 1);
-  assert.equal(store.leetcode_tracker_pending_index_entries[0].titleSlug, "three-sum");
+  const pendingAfterSuccess = await githubService.readPendingIndexEntries();
+  assert.equal(pendingAfterSuccess.length, 1);
+  assert.equal(pendingAfterSuccess[0].titleSlug, "three-sum");
 });
 
 test("content script delegates README index update to background single-writer when available", async () => {
@@ -818,10 +823,15 @@ test("duplicate-content skip recovers pending entries, guard returns are structu
   store.leetcode_tracker_token = "test-token";
   store.leetcode_tracker_code_submit = false;
   const freshService = new GithubService();
+  const sameFallbackEvent = createSourceEventMeta();
   const emptySlugProblem = makeProblem({ slug: "", problemTitle: "" });
   emptySlugProblem.questionFrontendId = "";
   emptySlugProblem.titleSlug = "";
-  const firstFallbackRes = await freshService.submitToGitHub(emptySlugProblem);
+  const firstFallbackRes = await freshService.submitToGitHub(
+    emptySlugProblem,
+    "",
+    sameFallbackEvent
+  );
   assert.equal(firstFallbackRes.solutionSynced, true);
   assert.equal(firstFallbackRes.indexUpdated, true);
   assert.ok(emptySlugProblem.slug.startsWith("problem-"));
@@ -831,11 +841,15 @@ test("duplicate-content skip recovers pending entries, guard returns are structu
   const readmeAfterFallback = base64ToUtf8(repoFiles.get("README.md").content);
   assert.ok(readmeAfterFallback.includes(`./${emptySlugProblem.slug}/`));
 
-  // A second Problem instance with identical content derives the exact same fallback slug
+  // Re-submitting the same fallback event with identical metadata results in indexUpdated: false
   const secondEmptySlugProblem = makeProblem({ slug: "", problemTitle: "" });
   secondEmptySlugProblem.questionFrontendId = "";
   secondEmptySlugProblem.titleSlug = "";
-  const secondRes = await freshService.submitToGitHub(secondEmptySlugProblem);
+  const secondRes = await freshService.submitToGitHub(
+    secondEmptySlugProblem,
+    "",
+    sameFallbackEvent
+  );
   assert.equal(secondEmptySlugProblem.slug, emptySlugProblem.slug);
   assert.equal(secondRes.solutionSynced, true);
   assert.equal(secondRes.indexUpdated, false);
@@ -895,11 +909,15 @@ test("stale pending entries are cleared on superseded path, topic tags, and id:1
       },
     ])
   );
-  assert.equal(store.leetcode_tracker_pending_index_entries.length, 1);
-  assert.equal(store.leetcode_tracker_pending_index_entries[0].relativePath, "./1-TwoSum/");
-  assert.equal(store.leetcode_tracker_pending_index_entries[0].topicTags.length, 2);
+  const pendingAfterStaleFail = await githubService.readPendingIndexEntries();
+  assert.equal(pendingAfterStaleFail.length, 1);
+  assert.equal(pendingAfterStaleFail[0].relativePath, "./1-TwoSum/");
+  assert.equal(pendingAfterStaleFail[0].topicTags.length, 2);
 
   // Reset to stale pending entry (same titleSlug, old path & tags), then succeed with newer entry
+  for (const k of Object.keys(store)) {
+    if (k.startsWith("leetcode_tracker_pending_")) delete store[k];
+  }
   store.leetcode_tracker_pending_index_entries = [
     {
       key: "two-sum",
@@ -926,7 +944,7 @@ test("stale pending entries are cleared on superseded path, topic tags, and id:1
       folderName: "1-TwoSum",
     },
   ]);
-  assert.equal(store.leetcode_tracker_pending_index_entries, undefined);
+  assert.equal((await githubService.readPendingIndexEntries()).length, 0);
 
   // 5. Subsequent unrelated update must NOT roll back two-sum
   await githubService.updateRootReadmeIndex([
@@ -1029,6 +1047,7 @@ test("bulk sync adopts existing legacy problem folder without creating canonical
     ],
   ]);
   let putCalls = 0;
+  let solutionPutCalls = 0;
 
   global.fetch = async (url, options = {}) => {
     const method = options.method || "GET";
@@ -1046,6 +1065,9 @@ test("bulk sync adopts existing legacy problem folder without creating canonical
     }
     if (method === "PUT") {
       putCalls++;
+      if (path !== "README.md") {
+        solutionPutCalls++;
+      }
       const body = JSON.parse(options.body);
       const isNew = !repoFiles.has(path);
       repoFiles.set(path, { content: body.content, sha: `sha-${putCalls}` });
@@ -1113,11 +1135,23 @@ test("bulk sync adopts existing legacy problem folder without creating canonical
   assert.ok(readmeText.includes("./167-TwoSumII-InputArrayIsSorted/"));
   assert.ok(!readmeText.includes("./167-TwoSumIiInputArrayIsSorted/"));
 
-  // Second run must remain completely idempotent (0 PUT calls)
-  const putsBeforeSecond = putCalls;
+  // Second run must not create duplicate solution files/folders or duplicate README entries
+  const solutionPutsBeforeSecond = solutionPutCalls;
   const secondRun = await makeSyncService().startSync();
   assert.equal(secondRun.success, true);
-  assert.equal(putCalls, putsBeforeSecond);
+  assert.equal(solutionPutCalls, solutionPutsBeforeSecond);
+  const readmeAfterSecond = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.equal(
+    readmeAfterSecond.match(/167\. Two Sum II - Input Array Is Sorted/g).length,
+    1
+  );
+  // Empty recovery pass with no new events makes 0 PUT calls
+  const putsBeforeEmptyRecovery = putCalls;
+  const recoverySvc = new GithubService();
+  await recoverySvc.init();
+  const recoveryRes = await recoverySvc.updateRootReadmeIndex([]);
+  assert.equal(recoveryRes.skipped, true);
+  assert.equal(putCalls, putsBeforeEmptyRecovery);
 });
 
 test("Problem.ensureMetadata does not clear newer navigation promise and parses query/fragment URLs consistently", async () => {
@@ -1297,9 +1331,10 @@ test("delayed stale pending write with new _pendingId never rolls back on PUT su
       },
     ])
   );
-  assert.equal(store.leetcode_tracker_pending_index_entries.length, 1);
-  assert.equal(store.leetcode_tracker_pending_index_entries[0].relativePath, "./1-NewPath/");
-  assert.equal(store.leetcode_tracker_pending_index_entries[0].topicTags.length, 2);
+  const pendingRev2 = await githubService.readPendingIndexEntries();
+  assert.equal(pendingRev2.length, 1);
+  assert.equal(pendingRev2[0].relativePath, "./1-NewPath/");
+  assert.equal(pendingRev2[0].topicTags.length, 2);
 
   // 2. Delayed stale write during successful PUT must be cleared, not retained
   shouldFailPut = false;
@@ -1317,7 +1352,7 @@ test("delayed stale pending write with new _pendingId never rolls back on PUT su
       _rev: 2,
     },
   ]);
-  assert.equal(store.leetcode_tracker_pending_index_entries, undefined);
+  assert.equal((await githubService.readPendingIndexEntries()).length, 0);
 
   // 3. Subsequent unrelated update must preserve ./1-NewPath/ and Hash Table
   global.fetch = async (url, options = {}) => {
@@ -1490,9 +1525,904 @@ test("background messaging failure in content script does not start a competing 
     assert.equal(res.indexUpdated, false);
     assert.ok(res.indexError.includes("Receiving end does not exist"));
     assert.equal(readmeFetchAttempted, false);
-    assert.equal(store.leetcode_tracker_pending_index_entries.length, 1);
-    assert.equal(store.leetcode_tracker_pending_index_entries[0].titleSlug, "two-sum");
+    const pending = await githubService.readPendingIndexEntries();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].titleSlug, "two-sum");
   } finally {
+    delete global.window;
+    delete global.document;
+  }
+});
+
+test("production source-event ordering defeats unversioned stale fallback on both PUT success and failure", async () => {
+  const store = createMockChromeStorage();
+  const repoFiles = new Map();
+  let failReadme = false;
+
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    const path = url.replace(
+      "https://api.github.com/repos/testuser/leetcode-solutions/contents/",
+      ""
+    );
+    if (path === "README.md") {
+      if (method === "GET") {
+        return repoFiles.has("README.md")
+          ? jsonResponse(200, repoFiles.get("README.md"))
+          : jsonResponse(404, { message: "Not Found" });
+      }
+      if (method === "PUT") {
+        // Inject an older unversioned fallback entry into pending storage while PUT is in flight
+        await new GithubService().persistPendingEvents([
+          {
+            titleSlug: "two-sum",
+            questionFrontendId: "1",
+            problemTitle: "Two Sum",
+            difficulty: "Easy",
+            topicTags: [{ name: "Array", slug: "array" }],
+            relativePath: "./1-OldPath/",
+          },
+        ]);
+        if (failReadme) {
+          return jsonResponse(500, { message: "Server Error" });
+        }
+        const body = JSON.parse(options.body);
+        repoFiles.set("README.md", {
+          content: body.content,
+          sha: `sha-${repoFiles.size + 1}`,
+        });
+        return jsonResponse(200, {});
+      }
+    }
+    if (method === "GET") {
+      return repoFiles.has(path)
+        ? jsonResponse(200, repoFiles.get(path))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      const body = JSON.parse(options.body);
+      repoFiles.set(path, { content: body.content, sha: "sha-sol" });
+      return jsonResponse(201, {});
+    }
+  };
+
+  // Case 1: PUT succeeds using real production sourceEvent created by submitToGitHub
+  const svcSuccess = new GithubService();
+  const successRes = await svcSuccess.submitToGitHub(
+    makeProblem({
+      slug: "1-NewPath",
+      topicTags: [
+        { name: "Array", slug: "array" },
+        { name: "Hash Table", slug: "hash-table" },
+      ],
+    })
+  );
+  assert.equal(successRes.solutionSynced, true);
+  assert.equal(successRes.indexUpdated, true);
+  // Stale unversioned fallback must NOT survive or roll back README on unrelated update
+  assert.equal((await svcSuccess.readPendingIndexEntries()).length, 0);
+
+  await svcSuccess.submitToGitHub(
+    makeProblem({
+      slug: "2-AddTwoNumbers",
+      titleSlug: "add-two-numbers",
+      questionFrontendId: "2",
+      problemTitle: "Add Two Numbers",
+      difficulty: "Medium",
+      topicTags: [{ name: "Linked List", slug: "linked-list" }],
+    })
+  );
+  const readmeAfterSuccess = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(readmeAfterSuccess.includes("./1-NewPath/"));
+  assert.ok(!readmeAfterSuccess.includes("./1-OldPath/"));
+  assert.ok(readmeAfterSuccess.includes("### Hash Table"));
+
+  // Case 2: PUT fails; newer production sourceEvent must beat unversioned stale fallback
+  for (const k of Object.keys(store)) {
+    if (k.startsWith("leetcode_tracker_pending_")) delete store[k];
+  }
+  repoFiles.delete("README.md");
+  failReadme = true;
+  const svcFail = new GithubService();
+  const failRes = await svcFail.submitToGitHub(
+    makeProblem({
+      slug: "1-NewPath",
+      topicTags: [
+        { name: "Array", slug: "array" },
+        { name: "Hash Table", slug: "hash-table" },
+      ],
+    })
+  );
+  assert.equal(failRes.solutionSynced, true);
+  assert.equal(failRes.indexUpdated, false);
+
+  const recoveredPending = await svcFail.readPendingIndexEntries();
+  assert.equal(recoveredPending.length, 1);
+  assert.equal(recoveredPending[0].relativePath, "./1-NewPath/");
+  assert.equal(recoveredPending[0].topicTags.length, 2);
+});
+
+test("concurrent pending-storage writes from independent contexts preserve distinct problems, same-problem ordering, and legacy migration", async () => {
+  const store = createMockChromeStorage({
+    // Pre-existing legacy pending entry
+    leetcode_tracker_pending_index_entries: [
+      {
+        titleSlug: "valid-parentheses",
+        questionFrontendId: "20",
+        title: "Valid Parentheses",
+        difficulty: "Easy",
+        topicTags: [{ name: "Stack", slug: "stack" }],
+        relativePath: "./20-ValidParentheses/",
+      },
+    ],
+  });
+
+  const tabA = new GithubService();
+  const tabB = new GithubService();
+  await Promise.all([tabA.init(), tabB.init()]);
+
+  // Simulate Tab A and Tab B originating events and failing background messaging concurrently
+  const evtA = createSourceEventMeta();
+  const evtB = createSourceEventMeta();
+  const evtSameOld = createSourceEventMeta();
+  const evtSameNew = createSourceEventMeta();
+
+  await Promise.all([
+    tabA.persistPendingEvents([
+      {
+        ...evtA,
+        titleSlug: "two-sum",
+        questionFrontendId: "1",
+        problemTitle: "Two Sum",
+        difficulty: "Easy",
+        topicTags: [{ name: "Array", slug: "array" }],
+        folderName: "1-TwoSum",
+      },
+    ]),
+    tabB.persistPendingEvents([
+      {
+        ...evtB,
+        titleSlug: "add-two-numbers",
+        questionFrontendId: "2",
+        problemTitle: "Add Two Numbers",
+        difficulty: "Medium",
+        topicTags: [{ name: "Linked List", slug: "linked-list" }],
+        folderName: "2-AddTwoNumbers",
+      },
+    ]),
+    // Deliver newer first, older second for same problem
+    tabB.persistPendingEvents([
+      {
+        ...evtSameNew,
+        titleSlug: "3sum",
+        questionFrontendId: "15",
+        problemTitle: "3Sum",
+        difficulty: "Medium",
+        topicTags: [
+          { name: "Array", slug: "array" },
+          { name: "Two Pointers", slug: "two-pointers" },
+        ],
+        folderName: "15-3SumNew",
+      },
+    ]),
+    tabA.persistPendingEvents([
+      {
+        ...evtSameOld,
+        titleSlug: "3sum",
+        questionFrontendId: "15",
+        problemTitle: "3Sum",
+        difficulty: "Medium",
+        topicTags: [{ name: "Array", slug: "array" }],
+        folderName: "15-3SumOld",
+      },
+    ]),
+  ]);
+
+  // Verify independent per-event keys were written (4 evt keys + 1 legacy key)
+  const evtKeys = Object.keys(store).filter((k) =>
+    k.startsWith("leetcode_tracker_pending_evt_")
+  );
+  assert.equal(evtKeys.length, 4);
+
+  // Background worker recovers all (legacy + Tab A + Tab B + newer 3Sum) in one PUT,
+  // while preserving a concurrent Tab C event written while PUT is in flight
+  const repoFiles = new Map();
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      await tabA.persistPendingEvents([
+        {
+          ...createSourceEventMeta(),
+          titleSlug: "merge-intervals",
+          questionFrontendId: "56",
+          problemTitle: "Merge Intervals",
+          difficulty: "Medium",
+          topicTags: [{ name: "Sorting", slug: "sorting" }],
+          folderName: "56-MergeIntervals",
+        },
+      ]);
+      const body = JSON.parse(options.body);
+      repoFiles.set("README.md", { content: body.content, sha: "sha-1" });
+      return jsonResponse(201, {});
+    }
+  };
+
+  const bgService = new GithubService();
+  await bgService.init();
+  await bgService.updateRootReadmeIndex([]);
+
+  const readmeText = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(readmeText.includes("1. Two Sum"));
+  assert.ok(readmeText.includes("2. Add Two Numbers"));
+  assert.ok(readmeText.includes("15. 3Sum"));
+  assert.ok(readmeText.includes("./15-3SumNew/"));
+  assert.ok(!readmeText.includes("./15-3SumOld/"));
+  assert.ok(readmeText.includes("20. Valid Parentheses"));
+
+  // Legacy array must be cleaned up, while Tab C's concurrent event survived
+  assert.equal(store.leetcode_tracker_pending_index_entries, undefined);
+  const remaining = await bgService.readPendingIndexEntries();
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].titleSlug, "merge-intervals");
+});
+
+test("durable README revision metadata prevents rollback even when chrome.storage.local.remove fails and service restarts", async () => {
+  const store = createMockChromeStorage();
+  const repoFiles = new Map();
+  let allowRemove = false;
+  const origRemove = global.chrome.storage.local.remove;
+  global.chrome.storage.local.remove = async (keys) => {
+    if (!allowRemove) {
+      throw new Error("Simulated storage remove failure");
+    }
+    return origRemove(keys);
+  };
+
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return repoFiles.has("README.md")
+        ? jsonResponse(200, repoFiles.get("README.md"))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      const body = JSON.parse(options.body);
+      repoFiles.set("README.md", {
+        content: body.content,
+        sha: `sha-${repoFiles.size + 1}`,
+      });
+      return jsonResponse(200, {});
+    }
+  };
+
+  const olderEvt = createSourceEventMeta();
+  const newerEvt = createSourceEventMeta();
+
+  // Persist older pending event + genuinely unapplied problem pending event
+  const svc1 = new GithubService();
+  await svc1.init();
+  await svc1.persistPendingEvents([
+    {
+      ...olderEvt,
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      folderName: "1-OldPath",
+    },
+  ]);
+
+  // Newer revision succeeds in publishing to GitHub, but pending removal fails!
+  await svc1.updateRootReadmeIndex([
+    {
+      ...newerEvt,
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [
+        { name: "Array", slug: "array" },
+        { name: "Hash Table", slug: "hash-table" },
+      ],
+      folderName: "1-NewPath",
+    },
+  ]);
+
+  // Confirm old pending key is still in storage because remove() threw
+  assert.ok((await svc1.readPendingIndexEntries()).length >= 1);
+
+  // Restart service (new instance) + run unrelated update: README must NOT roll back!
+  const svcRestarted = new GithubService();
+  await svcRestarted.init();
+  await svcRestarted.updateRootReadmeIndex([
+    {
+      ...createSourceEventMeta(),
+      titleSlug: "add-two-numbers",
+      questionFrontendId: "2",
+      problemTitle: "Add Two Numbers",
+      difficulty: "Medium",
+      topicTags: [{ name: "Linked List", slug: "linked-list" }],
+      folderName: "2-AddTwoNumbers",
+    },
+  ]);
+
+  const readmeAfterRestart = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(readmeAfterRestart.includes("./1-NewPath/"));
+  assert.ok(!readmeAfterRestart.includes("./1-OldPath/"));
+  assert.ok(readmeAfterRestart.includes("### Hash Table"));
+  assert.ok(readmeAfterRestart.includes("2. Add Two Numbers"));
+
+  // Now queue one genuinely unapplied event and allow cleanup to succeed on recovery
+  await svcRestarted.persistPendingEvents([
+    {
+      ...createSourceEventMeta(),
+      titleSlug: "3sum",
+      questionFrontendId: "15",
+      problemTitle: "3Sum",
+      difficulty: "Medium",
+      topicTags: [{ name: "Two Pointers", slug: "two-pointers" }],
+      folderName: "15-3Sum",
+    },
+  ]);
+  allowRemove = true;
+  const svcRecovery = new GithubService();
+  await svcRecovery.init();
+  await svcRecovery.updateRootReadmeIndex([]);
+
+  const finalReadme = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(finalReadme.includes("./1-NewPath/"));
+  assert.ok(!finalReadme.includes("./1-OldPath/"));
+  assert.ok(finalReadme.includes("15. 3Sum"));
+  assert.equal((await svcRecovery.readPendingIndexEntries()).length, 0);
+});
+
+test("acknowledged background failure without persisted flag and messaging timeout both persist durable retry records", async () => {
+  const store = createMockChromeStorage();
+  global.window = { location: { href: "https://leetcode.com/problems/two-sum/" } };
+  global.document = {};
+
+  try {
+    // 1. Background responds { handled: true, success: false, persisted: false }
+    global.chrome.runtime.sendMessage = (_msg, cb) => {
+      cb({
+        handled: true,
+        success: false,
+        persisted: false,
+        error: "Background init failed",
+      });
+    };
+
+    const svcAckFail = new GithubService();
+    await svcAckFail.init();
+    await assert.rejects(
+      () =>
+        svcAckFail.updateRootReadmeIndex([
+          {
+            titleSlug: "two-sum",
+            questionFrontendId: "1",
+            problemTitle: "Two Sum",
+            difficulty: "Easy",
+            topicTags: [{ name: "Array", slug: "array" }],
+            folderName: "1-TwoSum",
+          },
+        ]),
+      /Background init failed/
+    );
+    const pendingAfterAckFail = await svcAckFail.readPendingIndexEntries();
+    assert.equal(pendingAfterAckFail.length, 1);
+    assert.equal(pendingAfterAckFail[0].titleSlug, "two-sum");
+
+    // 2. Background never invokes callback -> bounded timeout triggers and persists pending record
+    for (const k of Object.keys(store)) {
+      if (k.startsWith("leetcode_tracker_pending_")) delete store[k];
+    }
+    global.chrome.runtime.sendMessage = () => {};
+    await assert.rejects(
+      () =>
+        svcAckFail.delegateIndexUpdateToBackground(
+          [
+            {
+              ...createSourceEventMeta(),
+              titleSlug: "add-two-numbers",
+              questionFrontendId: "2",
+              problemTitle: "Add Two Numbers",
+              difficulty: "Medium",
+              topicTags: [{ name: "Linked List", slug: "linked-list" }],
+              folderName: "2-AddTwoNumbers",
+            },
+          ],
+          { timeoutMs: 25 }
+        ),
+      /timed out/
+    );
+    const pendingAfterTimeout = await svcAckFail.readPendingIndexEntries();
+    assert.equal(pendingAfterTimeout.length, 1);
+    assert.equal(pendingAfterTimeout[0].titleSlug, "add-two-numbers");
+  } finally {
+    delete global.window;
+    delete global.document;
+  }
+});
+
+test("Priority 1: no-op update advances applied revision watermark and blocks subsequent older delayed events", async () => {
+  createMockChromeStorage();
+  const repoFiles = new Map();
+  let readmePuts = 0;
+
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return repoFiles.has("README.md")
+        ? jsonResponse(200, repoFiles.get("README.md"))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      readmePuts++;
+      const body = JSON.parse(options.body);
+      repoFiles.set("README.md", {
+        content: body.content,
+        sha: `sha-${readmePuts}`,
+      });
+      return jsonResponse(200, {});
+    }
+  };
+
+  const svc = new GithubService();
+  await svc.init();
+
+  // 1. Publish Two Sum at revision 100
+  await svc.updateRootReadmeIndex([
+    {
+      _rev: 100,
+      _eventId: "evt-100",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      folderName: "1-TwoSum",
+    },
+  ]);
+
+  // 2. Newer no-op event (rev 200) with identical visible content MUST advance revision to 200
+  const noopAdvance = await svc.updateRootReadmeIndex([
+    {
+      _rev: 200,
+      _eventId: "evt-200",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      folderName: "1-TwoSum",
+    },
+  ]);
+  assert.equal(noopAdvance.updated, true);
+  const readmeAt200 = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(readmeAt200.includes('"r":200'));
+
+  // 3. Replaying the exact same event (rev 200, evt-200) is idempotent (0 PUTs)
+  const putsBeforeReplay = readmePuts;
+  const replay = await svc.updateRootReadmeIndex([
+    {
+      _rev: 200,
+      _eventId: "evt-200",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      folderName: "1-TwoSum",
+    },
+  ]);
+  assert.equal(replay.upToDate, true);
+  assert.equal(readmePuts, putsBeforeReplay);
+
+  // 4. Delayed older event (rev 150) with stale path must NOT overwrite rev 200
+  const staleRes = await svc.updateRootReadmeIndex([
+    {
+      _rev: 150,
+      _eventId: "evt-150",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      folderName: "1-StaleOld",
+    },
+  ]);
+  assert.equal(staleRes.upToDate, true);
+  assert.equal(readmePuts, putsBeforeReplay);
+
+  // 5. Subsequent unrelated update preserves Two Sum at revision 200
+  await svc.updateRootReadmeIndex([
+    {
+      _rev: 250,
+      _eventId: "evt-250",
+      titleSlug: "add-two-numbers",
+      questionFrontendId: "2",
+      problemTitle: "Add Two Numbers",
+      difficulty: "Medium",
+      topicTags: [{ name: "Linked List", slug: "linked-list" }],
+      folderName: "2-AddTwoNumbers",
+    },
+  ]);
+  const finalReadme = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(finalReadme.includes("./1-TwoSum/"));
+  assert.ok(!finalReadme.includes("./1-StaleOld/"));
+  assert.ok(finalReadme.includes('"r":200'));
+});
+
+test("Priority 2: authoritative allocator orders same-ms events, equal-rev cleanup spares unapplied events, and deterministic tie-breaker holds", async () => {
+  const store = createMockChromeStorage();
+  const repoFiles = new Map();
+
+  // 1. Independent contexts calling authoritative allocator in the same millisecond get strictly increasing revisions
+  let bgSeq = 0;
+  const origDateNow = Date.now;
+  Date.now = () => 1700000000000;
+  try {
+    global.window = { location: { href: "https://leetcode.com/problems/two-sum/" } };
+    global.document = {};
+    global.chrome.runtime.sendMessage = (msg, cb) => {
+      if (msg.type === "allocateSourceRevision") {
+        bgSeq += 1;
+        cb({ revision: 1700000000000000 + bgSeq });
+        return;
+      }
+      cb({ handled: false });
+    };
+
+    const evtCtxA = await GithubService.allocateSourceEventMeta();
+    const evtCtxB = await GithubService.allocateSourceEventMeta();
+    assert.ok(evtCtxB._rev > evtCtxA._rev);
+    assert.notEqual(evtCtxA._eventId, evtCtxB._eventId);
+  } finally {
+    Date.now = origDateNow;
+    delete global.window;
+    delete global.document;
+  }
+
+  // 2. Equal-revision event arriving during PUT is NOT deleted by cleanup, and different problems stay independent
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return repoFiles.has("README.md")
+        ? jsonResponse(200, repoFiles.get("README.md"))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      // Inject an equal-revision (_rev: 1000) event with a DIFFERENT _eventId and DIFFERENT content while PUT executes
+      await new GithubService().persistPendingEvents([
+        {
+          _rev: 1000,
+          _eventId: "evt-z-concurrent",
+          titleSlug: "two-sum",
+          questionFrontendId: "1",
+          problemTitle: "Two Sum",
+          difficulty: "Easy",
+          topicTags: [
+            { name: "Array", slug: "array" },
+            { name: "Hash Table", slug: "hash-table" },
+          ],
+          folderName: "1-ConcurrentPath",
+        },
+        {
+          _rev: 1000,
+          _eventId: "evt-other-problem",
+          titleSlug: "3sum",
+          questionFrontendId: "15",
+          problemTitle: "3Sum",
+          difficulty: "Medium",
+          topicTags: [{ name: "Two Pointers", slug: "two-pointers" }],
+          folderName: "15-3Sum",
+        },
+      ]);
+      const body = JSON.parse(options.body);
+      repoFiles.set("README.md", {
+        content: body.content,
+        sha: `sha-${repoFiles.size + 1}`,
+      });
+      return jsonResponse(200, {});
+    }
+  };
+
+  const svc = new GithubService();
+  await svc.init();
+  await svc.updateRootReadmeIndex([
+    {
+      _rev: 1000,
+      _eventId: "evt-a-first",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      folderName: "1-FirstPath",
+    },
+  ]);
+
+  // Both unapplied equal-revision events (two-sum evt-z-concurrent & 3sum) MUST remain in pending storage
+  const remaining = await svc.readPendingIndexEntries();
+  assert.equal(remaining.length, 2);
+  assert.ok(remaining.some((e) => e._eventId === "evt-z-concurrent"));
+  assert.ok(remaining.some((e) => e._eventId === "evt-other-problem"));
+
+  // Next sync applies evt-z-concurrent ("evt-z-concurrent" > "evt-a-first") and 3sum,
+  // while a stale _rev: 500 event cannot overwrite either.
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return jsonResponse(200, repoFiles.get("README.md"));
+    }
+    const body = JSON.parse(options.body);
+    repoFiles.set("README.md", {
+      content: body.content,
+      sha: `sha-${repoFiles.size + 1}`,
+    });
+    return jsonResponse(200, {});
+  };
+  await svc.updateRootReadmeIndex([
+    {
+      _rev: 500,
+      _eventId: "evt-stale-500",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      folderName: "1-Stale500",
+    },
+  ]);
+  const finalReadme = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(finalReadme.includes("./1-ConcurrentPath/"));
+  assert.ok(!finalReadme.includes("./1-Stale500/"));
+  assert.ok(finalReadme.includes("15. 3Sum"));
+  assert.equal((await svc.readPendingIndexEntries()).length, 0);
+});
+
+test("Priority 3 & 5: untrusted legacy high _rev loses to source event, and multiplicity-aware legacy cleanup preserves concurrent legacy appends/modifications", async () => {
+  const store = createMockChromeStorage({
+    leetcode_tracker_pending_index_entries: [
+      {
+        titleSlug: "two-sum",
+        questionFrontendId: "1",
+        title: "Two Sum",
+        difficulty: "Easy",
+        topicTags: [{ name: "Array", slug: "array" }],
+        relativePath: "./1-LegacyOld/",
+        _rev: 999999999999999, // Untrusted artificial high write-time _rev from old format
+        _eventId: "untrusted-old-id",
+      },
+      {
+        titleSlug: "valid-parentheses",
+        questionFrontendId: "20",
+        title: "Valid Parentheses",
+        difficulty: "Easy",
+        topicTags: [{ name: "Stack", slug: "stack" }],
+        relativePath: "./20-ValidParentheses/",
+      },
+      {
+        titleSlug: "valid-parentheses",
+        questionFrontendId: "20",
+        title: "Valid Parentheses",
+        difficulty: "Easy",
+        topicTags: [{ name: "Stack", slug: "stack" }],
+        relativePath: "./20-ValidParentheses/",
+      },
+    ],
+  });
+
+  const repoFiles = new Map();
+  let failPut = true;
+  let modifyLegacyDuringPut = false;
+
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return repoFiles.has("README.md")
+        ? jsonResponse(200, repoFiles.get("README.md"))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      if (modifyLegacyDuringPut) {
+        // Older extension context appends a new legacy item, appends a 3rd identical Valid Parentheses,
+        // and modifies an existing entry in the legacy array during PUT.
+        store.leetcode_tracker_pending_index_entries.push(
+          {
+            titleSlug: "merge-intervals",
+            questionFrontendId: "56",
+            title: "Merge Intervals",
+            difficulty: "Medium",
+            topicTags: [{ name: "Sorting", slug: "sorting" }],
+            relativePath: "./56-MergeIntervals/",
+          },
+          {
+            titleSlug: "valid-parentheses",
+            questionFrontendId: "20",
+            title: "Valid Parentheses",
+            difficulty: "Easy",
+            topicTags: [{ name: "Stack", slug: "stack" }],
+            relativePath: "./20-ValidParentheses/",
+          }
+        );
+      }
+      if (failPut) {
+        return jsonResponse(500, { message: "Server Error" });
+      }
+      const body = JSON.parse(options.body);
+      repoFiles.set("README.md", {
+        content: body.content,
+        sha: `sha-${repoFiles.size + 1}`,
+      });
+      return jsonResponse(200, {});
+    }
+  };
+
+  const svc = new GithubService();
+  await svc.init();
+  const realSourceEvent = await GithubService.allocateSourceEventMeta();
+
+  // 1. Failed PUT: newer source event beats legacy untrusted high _rev, AND legacy data is migrated safely without loss
+  await assert.rejects(() =>
+    svc.updateRootReadmeIndex([
+      {
+        ...realSourceEvent,
+        titleSlug: "two-sum",
+        questionFrontendId: "1",
+        problemTitle: "Two Sum",
+        difficulty: "Easy",
+        topicTags: [
+          { name: "Array", slug: "array" },
+          { name: "Hash Table", slug: "hash-table" },
+        ],
+        folderName: "1-SourceNew",
+      },
+    ])
+  );
+
+  // Legacy array was migrated to evt_* keys and cleared; source event wins for two-sum, Valid Parentheses preserved
+  assert.equal(store.leetcode_tracker_pending_index_entries, undefined);
+  const migratedPending = await svc.readPendingIndexEntries();
+  assert.equal(migratedPending.length, 2);
+  const twoSumPending = migratedPending.find((e) => e.titleSlug === "two-sum");
+  assert.equal(twoSumPending.relativePath, "./1-SourceNew/");
+  assert.ok(migratedPending.some((e) => e.titleSlug === "valid-parentheses"));
+
+  // 2. Re-seed legacy array with duplicates to test multiplicity-aware cleanup + concurrent legacy append during PUT success
+  store.leetcode_tracker_pending_index_entries = [
+    {
+      titleSlug: "valid-parentheses",
+      questionFrontendId: "20",
+      title: "Valid Parentheses",
+      difficulty: "Easy",
+      topicTags: [{ name: "Stack", slug: "stack" }],
+      relativePath: "./20-ValidParentheses/",
+    },
+    {
+      titleSlug: "valid-parentheses",
+      questionFrontendId: "20",
+      title: "Valid Parentheses",
+      difficulty: "Easy",
+      topicTags: [{ name: "Stack", slug: "stack" }],
+      relativePath: "./20-ValidParentheses/",
+    },
+  ];
+  failPut = false;
+  modifyLegacyDuringPut = true;
+
+  await svc.updateRootReadmeIndex([]);
+  modifyLegacyDuringPut = false;
+
+  // Snapshot consumed 2 copies of Valid Parentheses; the 3rd copy appended during PUT and Merge Intervals MUST survive!
+  assert.equal(store.leetcode_tracker_pending_index_entries.length, 2);
+  assert.ok(
+    store.leetcode_tracker_pending_index_entries.some(
+      (e) => e.titleSlug === "merge-intervals"
+    )
+  );
+  assert.ok(
+    store.leetcode_tracker_pending_index_entries.some(
+      (e) => e.titleSlug === "valid-parentheses"
+    )
+  );
+
+  // Final recovery consumes the remaining 2 legacy entries cleanly and is idempotent
+  await svc.updateRootReadmeIndex([]);
+  assert.equal(store.leetcode_tracker_pending_index_entries, undefined);
+  const readmeFinal = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(readmeFinal.includes("./1-SourceNew/"));
+  assert.ok(!readmeFinal.includes("./1-LegacyOld/"));
+  assert.ok(readmeFinal.includes("20. Valid Parentheses"));
+  assert.ok(readmeFinal.includes("56. Merge Intervals"));
+});
+
+test("Priority 4: persistPendingEvents and background delegation report storage failures truthfully", async () => {
+  const store = createMockChromeStorage();
+  const svc = new GithubService();
+  await svc.init();
+
+  // 1. storage.set succeeds -> truthful { ok: true, count: 1 }
+  const okRes = await svc.persistPendingEvents([
+    {
+      ...createSourceEventMeta(),
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      folderName: "1-TwoSum",
+    },
+  ]);
+  assert.deepEqual(okRes, { ok: true, count: 1 });
+
+  // 2. storage.set rejects -> truthful { ok: false, count: 0, error }
+  const origSet = global.chrome.storage.local.set;
+  global.chrome.storage.local.set = async () => {
+    throw new Error("QuotaExceededError");
+  };
+  try {
+    const failRes = await svc.persistPendingEvents([
+      {
+        ...createSourceEventMeta(),
+        titleSlug: "add-two-numbers",
+        questionFrontendId: "2",
+        problemTitle: "Add Two Numbers",
+        difficulty: "Medium",
+        topicTags: [{ name: "Linked List", slug: "linked-list" }],
+        folderName: "2-AddTwoNumbers",
+      },
+    ]);
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.count, 0);
+    assert.ok(failRes.error.includes("QuotaExceededError"));
+
+    // 3. Content-side delegation handles background { success: false, persisted: false } + storage rejection
+    //    without starting a competing writer and surfaces honest error
+    global.window = { location: { href: "https://leetcode.com/problems/two-sum/" } };
+    global.document = {};
+    let readmeFetchCalled = false;
+    global.fetch = async (url) => {
+      if (url.includes("README.md")) readmeFetchCalled = true;
+      return jsonResponse(200, {});
+    };
+    global.chrome.runtime.sendMessage = (_msg, cb) => {
+      cb({
+        handled: true,
+        success: false,
+        persisted: false,
+        persistError: "QuotaExceededError",
+        error: "GitHub 500",
+      });
+    };
+
+    let caughtErr = null;
+    try {
+      await svc.updateRootReadmeIndex([
+        {
+          ...createSourceEventMeta(),
+          titleSlug: "two-sum",
+          questionFrontendId: "1",
+          problemTitle: "Two Sum",
+          difficulty: "Easy",
+          topicTags: [{ name: "Array", slug: "array" }],
+          folderName: "1-TwoSum",
+        },
+      ]);
+    } catch (err) {
+      caughtErr = err;
+    }
+
+    assert.ok(caughtErr);
+    assert.equal(caughtErr.persisted, false);
+    assert.ok(caughtErr.message.includes("pending persistence failed"));
+    assert.equal(readmeFetchCalled, false);
+  } finally {
+    global.chrome.storage.local.set = origSet;
     delete global.window;
     delete global.document;
   }

@@ -3,6 +3,7 @@ import {
   utf8ToBase64,
   base64ToUtf8,
   buildProblemFolderSlug,
+  createSourceEventMeta,
   deriveDeterministicFallbackSlug,
   entriesMatch,
   normalizeSubfolder,
@@ -13,68 +14,33 @@ import {
 } from "../utils/topic-index-utils.js";
 
 const PENDING_INDEX_STORAGE_KEY = "leetcode_tracker_pending_index_entries";
+const PENDING_EVENT_KEY_PREFIX = "leetcode_tracker_pending_evt_";
 let readmeWriteQueue = Promise.resolve();
-let revisionSeq = 0;
-
-function nextRevision(minRevision = 0) {
-  revisionSeq += 1;
-  return Math.max(
-    Date.now() * 1000 + (revisionSeq % 1000),
-    minRevision + 1
-  );
-}
-
-function entrySnapshotSignature(entry) {
-  const normalized = normalizeProblemEntry(entry);
-  if (!normalized) {
-    return "";
-  }
-  const { _rev, ...contentOnly } = normalized;
-  return JSON.stringify(contentOnly);
-}
+let lastAllocatedRevision = 0;
+let fallbackEventSeq = 0;
 
 /**
- * Determine whether a pending entry in storage is genuinely newer than both
- * the synced batch and the base snapshot read at the start of the operation.
- * Never uses _pendingId as a freshness signal.
+ * Allocate a strictly monotonic revision within the current runtime context.
+ * In the background service worker, this acts as the single authoritative
+ * revision allocator across extension tabs.
+ *
+ * @returns {number} Monotonic revision number
  */
-function isGenuinelyNewerPendingEntry(pendingEntry, syncedEntry, basePending) {
-  const pendingRev =
-    typeof pendingEntry?._rev === "number" && Number.isFinite(pendingEntry._rev)
-      ? pendingEntry._rev
-      : 0;
-  const syncedRev =
-    typeof syncedEntry?._rev === "number" && Number.isFinite(syncedEntry._rev)
-      ? syncedEntry._rev
-      : 0;
+export function allocateMonotonicRevision() {
+  lastAllocatedRevision = Math.max(Date.now() * 1000, lastAllocatedRevision + 1);
+  return lastAllocatedRevision;
+}
 
-  if (pendingRev > 0 && syncedRev > 0) {
-    return pendingRev > syncedRev;
+function createPendingRecordId() {
+  fallbackEventSeq += 1;
+  return `${Date.now()}-${fallbackEventSeq}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function legacyItemSignature(item) {
+  if (!item || typeof item !== "object") {
+    return "";
   }
-
-  const pendingSig = entrySnapshotSignature(pendingEntry);
-  if (!pendingSig) {
-    return false;
-  }
-
-  // If it matches the base snapshot content (even with a new _pendingId), it is stale.
-  if (
-    Array.isArray(basePending) &&
-    basePending.some(
-      (base) =>
-        entriesMatch(base, pendingEntry) &&
-        entrySnapshotSignature(base) === pendingSig
-    )
-  ) {
-    return false;
-  }
-
-  // If it matches the synced content, it is already reflected in the README.
-  if (syncedEntry && entrySnapshotSignature(syncedEntry) === pendingSig) {
-    return false;
-  }
-
-  return true;
+  return JSON.stringify(item);
 }
 
 /**
@@ -136,7 +102,55 @@ export default class GithubService {
    * @param {Object} problem - Problem object containing code, metadata, and language info
    * @param {string} comment - Optional comment to include in the submission
    */
-  async submitToGitHub(problem, comment = "") {
+  static async allocateSourceEventMeta({ timeoutMs = 500 } = {}) {
+    const isContentContext =
+      typeof window !== "undefined" && typeof document !== "undefined";
+    if (
+      isContentContext &&
+      typeof chrome !== "undefined" &&
+      typeof chrome.runtime?.sendMessage === "function"
+    ) {
+      const allocatedRev = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (rev) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timerId);
+          resolve(rev);
+        };
+        const timerId = setTimeout(() => finish(null), timeoutMs);
+        try {
+          chrome.runtime.sendMessage(
+            { type: "allocateSourceRevision" },
+            (response) => {
+              if (chrome.runtime?.lastError) {
+                finish(null);
+                return;
+              }
+              const rev = Number(response?.revision);
+              finish(Number.isFinite(rev) && rev > 0 ? rev : null);
+            }
+          );
+        } catch (_) {
+          finish(null);
+        }
+      });
+      if (allocatedRev) {
+        return createSourceEventMeta(allocatedRev);
+      }
+      // Offline fallback when background allocator is unreachable: use wall-clock
+      // timestamp without per-context sequence offsets; ties break by _eventId.
+      return createSourceEventMeta(Date.now() * 1000);
+    }
+
+    return createSourceEventMeta(allocateMonotonicRevision());
+  }
+
+  async submitToGitHub(problem, comment = "", sourceEvent = null) {
+    const eventMeta =
+      sourceEvent && sourceEvent._rev
+        ? sourceEvent
+        : await GithubService.allocateSourceEventMeta();
     await this.init();
     this.problem = problem;
     this.comment = comment;
@@ -232,7 +246,7 @@ export default class GithubService {
         return { solutionSynced: false, skipped: false, indexUpdated: false };
       }
 
-      const entry = this.buildIndexEntry();
+      const entry = this.buildIndexEntry(this.problem, eventMeta);
       try {
         const indexResult = await this.updateRootReadmeIndex(
           entry ? [entry] : []
@@ -662,7 +676,7 @@ export default class GithubService {
     return `${this.dataConfig.REPOSITORY_URL}${this.userConfig.leetcode_tracker_username}/${this.userConfig.leetcode_tracker_repo}/contents/${subfolder}${cleanFolder}`;
   }
 
-  buildIndexEntry(problem = this.problem) {
+  buildIndexEntry(problem = this.problem, sourceEvent = null) {
     if (!problem) {
       return null;
     }
@@ -674,6 +688,8 @@ export default class GithubService {
       topicTags: problem.topicTags,
       folderName: problem.slug || this.getSanitizedSlug(),
       subfolder: this.userConfig?.leetcode_tracker_subfolder || "",
+      ...(sourceEvent?._rev ? { _rev: sourceEvent._rev } : {}),
+      ...(sourceEvent?._eventId ? { _eventId: sourceEvent._eventId } : {}),
     });
   }
 
@@ -685,16 +701,45 @@ export default class GithubService {
     return typeof window !== "undefined" && typeof document !== "undefined";
   }
 
-  async persistPendingOnMessagingFailure(entries) {
+  async persistPendingEvents(entries) {
     if (!Array.isArray(entries) || entries.length === 0) {
-      return;
+      return { ok: true, count: 0 };
     }
-    const existingPending = await this.readPendingIndexEntries();
-    const combined = mergeIndexEntries(existingPending, entries);
-    await this.writePendingIndexEntries(combined);
+    if (typeof chrome === "undefined" || !chrome.storage?.local) {
+      return {
+        ok: false,
+        count: 0,
+        error: "Chrome storage is unavailable for pending index persistence",
+      };
+    }
+    try {
+      const records = {};
+      for (const raw of entries) {
+        const normalized = normalizeProblemEntry(raw);
+        if (!normalized) continue;
+        // Preserve original source _rev (if any); never invent a newer _rev here.
+        const eventId = normalized._eventId || createPendingRecordId();
+        records[`${PENDING_EVENT_KEY_PREFIX}${eventId}`] = {
+          ...normalized,
+          _eventId: eventId,
+        };
+      }
+      const keys = Object.keys(records);
+      if (keys.length === 0) {
+        return { ok: true, count: 0 };
+      }
+      await chrome.storage.local.set(records);
+      return { ok: true, count: keys.length };
+    } catch (error) {
+      return {
+        ok: false,
+        count: 0,
+        error: error?.message || "Failed to persist pending index events",
+      };
+    }
   }
 
-  async delegateIndexUpdateToBackground(entries) {
+  async delegateIndexUpdateToBackground(entries, { timeoutMs = 15000 } = {}) {
     if (!this.isBrowserContentContext()) {
       return null;
     }
@@ -703,90 +748,266 @@ export default class GithubService {
       typeof chrome === "undefined" ||
       typeof chrome.runtime?.sendMessage !== "function"
     ) {
-      await this.persistPendingOnMessagingFailure(entries);
-      throw new Error(
-        "Background service worker messaging is unavailable for README index update"
+      const persistRes = await this.persistPendingEvents(entries);
+      const err = new Error(
+        persistRes.ok
+          ? "Background service worker messaging is unavailable for README index update"
+          : `Background service worker messaging is unavailable for README index update (pending persistence failed: ${persistRes.error})`
       );
+      err.persisted = persistRes.ok;
+      throw err;
     }
 
     return new Promise((resolve, reject) => {
+      let settled = false;
+      const failWithPending = async (message) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timerId);
+        const persistRes = await this.persistPendingEvents(entries);
+        const err = new Error(
+          persistRes.ok
+            ? message
+            : `${message} (pending persistence failed: ${persistRes.error})`
+        );
+        err.persisted = persistRes.ok;
+        reject(err);
+      };
+
+      const timerId =
+        timeoutMs > 0
+          ? setTimeout(
+              () => failWithPending("Background index update timed out"),
+              timeoutMs
+            )
+          : null;
+
       try {
         chrome.runtime.sendMessage(
           { type: "updateTopicIndex", entries },
           async (response) => {
+            if (settled) return;
             const lastError = chrome.runtime?.lastError;
             if (lastError) {
-              const errorMessage =
-                lastError.message || "Background index update messaging failed";
-              await this.persistPendingOnMessagingFailure(entries);
-              reject(new Error(errorMessage));
+              await failWithPending(
+                lastError.message || "Background index update messaging failed"
+              );
               return;
             }
             if (!response?.handled) {
-              await this.persistPendingOnMessagingFailure(entries);
-              reject(
-                new Error(
-                  "Background index update handler did not acknowledge the request"
-                )
+              await failWithPending(
+                "Background index update handler did not acknowledge the request"
               );
               return;
             }
+            settled = true;
+            clearTimeout(timerId);
             if (!response.success) {
-              reject(
-                new Error(response.error || "Background index update failed")
+              let persisted = response.persisted === true;
+              let persistError = response.persistError || "";
+              if (!persisted) {
+                const fallbackPersist = await this.persistPendingEvents(entries);
+                persisted = fallbackPersist.ok;
+                if (!fallbackPersist.ok) {
+                  persistError = fallbackPersist.error || persistError;
+                }
+              }
+              const baseMsg =
+                response.error || "Background index update failed";
+              const err = new Error(
+                persisted
+                  ? baseMsg
+                  : `${baseMsg} (pending persistence failed: ${
+                      persistError || "storage unavailable"
+                    })`
               );
+              err.persisted = persisted;
+              reject(err);
               return;
             }
             resolve(response.result || { updated: false });
           }
         );
       } catch (error) {
-        this.persistPendingOnMessagingFailure(entries).finally(() =>
-          reject(error)
-        );
+        failWithPending(error?.message || "Background index update failed");
       }
     });
   }
 
-  async readPendingIndexEntries() {
+  async readPendingStorageSnapshot() {
+    const eventRecords = [];
+    const legacyEntries = [];
+    const consumedLegacyCounts = new Map();
+
     try {
       if (typeof chrome !== "undefined" && chrome.storage?.local) {
-        const data = await chrome.storage.local.get(PENDING_INDEX_STORAGE_KEY);
-        return Array.isArray(data?.[PENDING_INDEX_STORAGE_KEY])
-          ? data[PENDING_INDEX_STORAGE_KEY]
-          : [];
+        let allData = null;
+        try {
+          allData = await chrome.storage.local.get(null);
+        } catch (_) {
+          allData = await chrome.storage.local.get(PENDING_INDEX_STORAGE_KEY);
+        }
+
+        if (allData && typeof allData === "object") {
+          for (const key of Object.keys(allData)) {
+            if (key.startsWith(PENDING_EVENT_KEY_PREFIX)) {
+              const normalized = normalizeProblemEntry(allData[key]);
+              if (normalized) {
+                eventRecords.push({ key, entry: normalized });
+              }
+            }
+          }
+
+          if (Array.isArray(allData[PENDING_INDEX_STORAGE_KEY])) {
+            for (const item of allData[PENDING_INDEX_STORAGE_KEY]) {
+              if (!item || typeof item !== "object") continue;
+              // Do not trust historical write-time _rev/_eventId from legacy array
+              // unless positive provenance is explicitly marked.
+              const trusted = item._revProvenance === "source";
+              const sanitizedItem = trusted
+                ? item
+                : (({ _rev, _eventId, ...rest }) => rest)(item);
+              const normalized = normalizeProblemEntry(sanitizedItem);
+              if (normalized) {
+                legacyEntries.push(normalized);
+                const sig = legacyItemSignature(item);
+                consumedLegacyCounts.set(
+                  sig,
+                  (consumedLegacyCounts.get(sig) || 0) + 1
+                );
+              }
+            }
+          }
+        }
       }
     } catch (_) {
       // Ignore storage read errors
     }
-    return [];
+
+    eventRecords.sort((a, b) => {
+      const revDiff = (a.entry._rev || 0) - (b.entry._rev || 0);
+      if (revDiff !== 0) return revDiff;
+      return String(a.entry._eventId || "").localeCompare(
+        String(b.entry._eventId || "")
+      );
+    });
+
+    // Legacy/unversioned entries first (_rev 0), then ascending by source _rev.
+    const entries = [
+      ...legacyEntries,
+      ...eventRecords.map((record) => record.entry),
+    ];
+
+    return {
+      entries,
+      legacyEntries,
+      consumedEventRecords: eventRecords,
+      consumedLegacyCounts,
+    };
   }
 
-  async writePendingIndexEntries(entries) {
+  async readPendingIndexEntries() {
+    const { entries } = await this.readPendingStorageSnapshot();
+    return mergeIndexEntries([], entries);
+  }
+
+  async cleanupLegacyArray(consumedLegacyCounts) {
+    if (!consumedLegacyCounts || consumedLegacyCounts.size === 0) {
+      return;
+    }
     try {
       if (typeof chrome !== "undefined" && chrome.storage?.local) {
-        if (Array.isArray(entries) && entries.length > 0) {
-          const normalizedList = entries
-            .map((entry) => {
-              const normalized = normalizeProblemEntry(entry);
-              if (!normalized) return null;
-              return normalized._rev
-                ? normalized
-                : { ...normalized, _rev: nextRevision() };
-            })
-            .filter(Boolean);
-          if (normalizedList.length > 0) {
-            await chrome.storage.local.set({
-              [PENDING_INDEX_STORAGE_KEY]: normalizedList,
-            });
-            return;
+        const data = await chrome.storage.local.get(PENDING_INDEX_STORAGE_KEY);
+        const latestArray = data?.[PENDING_INDEX_STORAGE_KEY];
+        if (!Array.isArray(latestArray)) {
+          return;
+        }
+        const remainingCounts = new Map(consumedLegacyCounts);
+        const remaining = [];
+        for (const item of latestArray) {
+          const sig = legacyItemSignature(item);
+          const count = remainingCounts.get(sig) || 0;
+          if (count > 0) {
+            remainingCounts.set(sig, count - 1);
+          } else {
+            remaining.push(item);
           }
         }
-        await chrome.storage.local.remove(PENDING_INDEX_STORAGE_KEY);
+        if (remaining.length === 0) {
+          await chrome.storage.local.remove(PENDING_INDEX_STORAGE_KEY);
+        } else {
+          await chrome.storage.local.set({
+            [PENDING_INDEX_STORAGE_KEY]: remaining,
+          });
+        }
       }
     } catch (_) {
-      // Ignore storage write errors
+      // Tolerate storage cleanup failure; legacy entries lack _rev and cannot
+      // overwrite published revisions.
     }
+  }
+
+  async cleanupAfterPublish({
+    consumedEventRecords,
+    consumedLegacyCounts,
+    allIncoming,
+    versionedIncoming,
+  }) {
+    const appliedEventIds = new Set();
+    for (const r of consumedEventRecords || []) {
+      if (r.entry?._eventId) appliedEventIds.add(r.entry._eventId);
+    }
+    for (const e of versionedIncoming || []) {
+      if (e?._eventId) appliedEventIds.add(e._eventId);
+    }
+
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage?.local) {
+        const keysToRemove = new Set(
+          (consumedEventRecords || []).map((r) => r.key)
+        );
+
+        let allData = null;
+        try {
+          allData = await chrome.storage.local.get(null);
+        } catch (_) {
+          allData = null;
+        }
+
+        if (allData && typeof allData === "object") {
+          for (const key of Object.keys(allData)) {
+            if (
+              !key.startsWith(PENDING_EVENT_KEY_PREFIX) ||
+              keysToRemove.has(key)
+            ) {
+              continue;
+            }
+            const pending = normalizeProblemEntry(allData[key]);
+            if (!pending) continue;
+
+            // Only delete if exact event identity was applied, or strictly
+            // superseded by a higher source revision for the same problem.
+            if (pending._eventId && appliedEventIds.has(pending._eventId)) {
+              keysToRemove.add(key);
+              continue;
+            }
+            const synced = allIncoming.find((s) => entriesMatch(pending, s));
+            if (synced && (synced._rev || 0) > (pending._rev || 0)) {
+              keysToRemove.add(key);
+            }
+          }
+        }
+
+        if (keysToRemove.size > 0) {
+          await chrome.storage.local.remove(Array.from(keysToRemove));
+        }
+      }
+    } catch (_) {
+      // Storage cleanup failure is tolerated: published README revision
+      // metadata prevents stale entries from rolling back future updates.
+    }
+
+    await this.cleanupLegacyArray(consumedLegacyCounts);
   }
 
   isNonRetryableReadmeStatus(status) {
@@ -819,75 +1040,75 @@ export default class GithubService {
    * @returns {Promise<Object>} Result metadata
    */
   async updateRootReadmeIndex(incomingEntries = [], { maxRetries = 3 } = {}) {
-    if (!this.userConfig || !this.dataConfig) {
-      await this.init();
+    let subfolder = this.userConfig?.leetcode_tracker_subfolder || "";
+    const prepareVersioned = (list, sub) =>
+      list
+        .map((entry) => {
+          const normalized =
+            entry && entry.relativePath
+              ? normalizeProblemEntry(entry)
+              : normalizeProblemEntry({ ...entry, subfolder: sub });
+          if (!normalized) return null;
+          if (normalized._rev && normalized._eventId) return normalized;
+          const meta = createSourceEventMeta(
+            normalized._rev || allocateMonotonicRevision()
+          );
+          return {
+            ...normalized,
+            _rev: normalized._rev || meta._rev,
+            _eventId: normalized._eventId || meta._eventId,
+          };
+        })
+        .filter(Boolean);
+
+    try {
+      if (!this.userConfig || !this.dataConfig) {
+        await this.init();
+        subfolder = this.userConfig?.leetcode_tracker_subfolder || "";
+      }
+    } catch (initError) {
+      const rawNormalized = prepareVersioned(incomingEntries, subfolder);
+      const persistRes = await this.persistPendingEvents(rawNormalized);
+      initError.persisted = persistRes.ok;
+      if (!persistRes.ok) {
+        initError.persistError = persistRes.error;
+        initError.message = `${initError.message} (pending persistence failed: ${persistRes.error})`;
+      }
+      throw initError;
     }
 
-    const subfolder = this.userConfig?.leetcode_tracker_subfolder || "";
-    const normalizedIncoming = incomingEntries
-      .map((entry) => {
-        const normalized =
-          entry && entry.relativePath
-            ? normalizeProblemEntry(entry)
-            : normalizeProblemEntry({ ...entry, subfolder });
-        return normalized;
-      })
-      .filter(Boolean);
+    const versionedIncoming = prepareVersioned(incomingEntries, subfolder);
 
     const delegated = await this.delegateIndexUpdateToBackground(
-      normalizedIncoming
+      versionedIncoming
     );
     if (delegated !== null) {
       return delegated;
     }
 
     const run = async () => {
-      if (!this.configurationService.isConfigValid(this.userConfig)) {
-        throw new Error("Invalid GitHub configuration for README index update");
-      }
-
-      const rawBasePending = await this.readPendingIndexEntries();
-      const basePending = rawBasePending
-        .map((entry) => normalizeProblemEntry(entry))
-        .filter(Boolean);
-
-      const maxBaseRev = basePending.reduce(
-        (max, entry) => Math.max(max, entry._rev || 0),
-        0
-      );
-      const versionedIncoming = normalizedIncoming.map((entry) =>
-        entry._rev
-          ? entry
-          : { ...entry, _rev: nextRevision(maxBaseRev) }
-      );
-
-      const allIncoming = mergeIndexEntries(basePending, versionedIncoming);
-
-      if (allIncoming.length === 0) {
-        return { updated: false, skipped: true };
-      }
-
-      const clearSyncedPendingEntries = async () => {
-        const latestPending = await this.readPendingIndexEntries();
-        const remaining = latestPending.filter((entry) => {
-          const matchedSynced = allIncoming.find((synced) =>
-            entriesMatch(entry, synced)
-          );
-          if (!matchedSynced) {
-            return true;
-          }
-          return isGenuinelyNewerPendingEntry(
-            entry,
-            matchedSynced,
-            basePending
-          );
-        });
-        await this.writePendingIndexEntries(remaining);
-      };
-
-      const url = this.buildRootReadmeUrl();
+      let legacyEntries = [];
+      let consumedEventRecords = [];
+      let consumedLegacyCounts = new Map();
 
       try {
+        if (!this.configurationService.isConfigValid(this.userConfig)) {
+          throw new Error("Invalid GitHub configuration for README index update");
+        }
+
+        const snapshot = await this.readPendingStorageSnapshot();
+        legacyEntries = snapshot.legacyEntries;
+        consumedEventRecords = snapshot.consumedEventRecords;
+        consumedLegacyCounts = snapshot.consumedLegacyCounts;
+
+        const allIncoming = mergeIndexEntries(snapshot.entries, versionedIncoming);
+
+        if (allIncoming.length === 0) {
+          return { updated: false, skipped: true };
+        }
+
+        const url = this.buildRootReadmeUrl();
+
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
           const getResponse = await this.fetchWithAuth(url, "GET");
 
@@ -914,7 +1135,12 @@ export default class GithubService {
           const nextReadme = mergeReadmeContent(existingContent, mergedEntries);
 
           if (existingContent !== null && nextReadme === existingContent) {
-            await clearSyncedPendingEntries();
+            await this.cleanupAfterPublish({
+              consumedEventRecords,
+              consumedLegacyCounts,
+              allIncoming,
+              versionedIncoming,
+            });
             return { updated: false, upToDate: true };
           }
 
@@ -930,7 +1156,12 @@ export default class GithubService {
           const putResponse = await this.fetchWithAuth(url, "PUT", putBody);
 
           if (putResponse.ok) {
-            await clearSyncedPendingEntries();
+            await this.cleanupAfterPublish({
+              consumedEventRecords,
+              consumedLegacyCounts,
+              allIncoming,
+              versionedIncoming,
+            });
             return { updated: true };
           }
 
@@ -951,19 +1182,24 @@ export default class GithubService {
           );
         }
       } catch (error) {
-        const latestPending = await this.readPendingIndexEntries();
-        const concurrentNewer = latestPending.filter((entry) => {
-          const matchedSynced = allIncoming.find((synced) =>
-            entriesMatch(entry, synced)
-          );
-          return isGenuinelyNewerPendingEntry(
-            entry,
-            matchedSynced,
-            basePending
-          );
-        });
-        const combinedPending = mergeIndexEntries(allIncoming, concurrentNewer);
-        await this.writePendingIndexEntries(combinedPending);
+        const incomingRes = await this.persistPendingEvents(versionedIncoming);
+        let legacyOk = true;
+        let legacyErr = "";
+        if (legacyEntries.length > 0) {
+          const migRes = await this.persistPendingEvents(legacyEntries);
+          legacyOk = migRes.ok;
+          legacyErr = migRes.error || "";
+          if (migRes.ok) {
+            await this.cleanupLegacyArray(consumedLegacyCounts);
+          }
+        }
+        const persisted = incomingRes.ok && legacyOk;
+        error.persisted = persisted;
+        if (!persisted) {
+          const persistError = incomingRes.error || legacyErr;
+          error.persistError = persistError;
+          error.message = `${error.message} (pending persistence failed: ${persistError})`;
+        }
         throw error;
       }
     };

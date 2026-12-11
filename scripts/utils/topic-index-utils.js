@@ -1,5 +1,28 @@
 export const MANAGED_START = "<!-- LEETCODE-TRACKER:START -->";
 export const MANAGED_END = "<!-- LEETCODE-TRACKER:END -->";
+const REVISIONS_PREFIX = "<!-- LEETCODE-TRACKER:REVISIONS ";
+const REVISIONS_SUFFIX = " -->";
+
+let sourceEventSeq = 0;
+
+/**
+ * Create an immutable source-event identity and monotonic revision at the
+ * moment an accepted submission or sync event is originated.
+ *
+ * @returns {{ _eventId: string, _rev: number }}
+ */
+export function createSourceEventMeta(explicitRev = null) {
+  sourceEventSeq += 1;
+  const rev =
+    typeof explicitRev === "number" && Number.isFinite(explicitRev) && explicitRev > 0
+      ? explicitRev
+      : Date.now() * 1000 + (sourceEventSeq % 1000);
+  const rand = Math.random().toString(36).slice(2, 10);
+  return {
+    _eventId: `${rev}-${sourceEventSeq}-${rand}`,
+    _rev: rev,
+  };
+}
 
 /**
  * Encode a UTF-8 string to Base64 (MV3 service-worker and Node.js safe).
@@ -371,6 +394,9 @@ export function normalizeProblemEntry(raw) {
     ...(typeof raw._rev === "number" && Number.isFinite(raw._rev) && raw._rev > 0
       ? { _rev: raw._rev }
       : {}),
+    ...(typeof raw._eventId === "string" && raw._eventId.trim()
+      ? { _eventId: raw._eventId.trim() }
+      : {}),
   };
 }
 
@@ -494,11 +520,31 @@ export function parseManagedIndex(readmeContent) {
   );
   const lines = section.split(/\r?\n/);
 
+  let revisionMap = {};
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith(REVISIONS_PREFIX) && trimmed.endsWith(REVISIONS_SUFFIX)) {
+      const jsonText = trimmed
+        .slice(REVISIONS_PREFIX.length, trimmed.length - REVISIONS_SUFFIX.length)
+        .trim();
+      try {
+        const parsed = JSON.parse(jsonText);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          revisionMap = parsed;
+        }
+      } catch (_) {
+        // Ignore malformed revision metadata and continue parsing entries
+      }
+      break;
+    }
+  }
+
   const entriesByPath = new Map();
   let currentTopic = "";
 
   for (const line of lines) {
     const trimmed = line.trim();
+    if (trimmed.startsWith("<!--")) continue;
     const headingMatch = trimmed.match(/^###\s+(.+)$/);
     if (headingMatch) {
       currentTopic = headingMatch[1].trim();
@@ -546,7 +592,31 @@ export function parseManagedIndex(readmeContent) {
   }
 
   return Array.from(entriesByPath.values())
-    .map((entry) => normalizeProblemEntry(entry))
+    .map((entry) => {
+      const normalized = normalizeProblemEntry(entry);
+      if (!normalized) return null;
+      const revRecord =
+        (normalized.questionFrontendId
+          ? revisionMap[`id:${normalized.questionFrontendId}`]
+          : undefined) ??
+        revisionMap[normalized.relativePath] ??
+        revisionMap[normalized.key];
+      if (typeof revRecord === "number" && Number.isFinite(revRecord) && revRecord > 0) {
+        return { ...normalized, _rev: revRecord };
+      }
+      if (revRecord && typeof revRecord === "object") {
+        const r = Number(revRecord.r);
+        const e = typeof revRecord.e === "string" ? revRecord.e.trim() : "";
+        if (Number.isFinite(r) && r > 0) {
+          return {
+            ...normalized,
+            _rev: r,
+            ...(e ? { _eventId: e } : {}),
+          };
+        }
+      }
+      return normalized;
+    })
     .filter(Boolean);
 }
 
@@ -644,11 +714,24 @@ function combineEntries(existing, incoming) {
       ? incoming._rev
       : 0;
 
-  // If both carry revisions and incoming is strictly older, keep existing authoritative.
-  const primary =
-    revExisting > 0 && revIncoming > 0 && revIncoming < revExisting
-      ? existing
-      : incoming;
+  let existingIsNewer = false;
+  if (revExisting > 0 && revIncoming === 0) {
+    // Versioned entries always outrank unversioned/legacy entries.
+    existingIsNewer = true;
+  } else if (revExisting > 0 && revIncoming > 0) {
+    if (revIncoming < revExisting) {
+      existingIsNewer = true;
+    } else if (revIncoming === revExisting) {
+      const idExisting = existing._eventId || "";
+      const idIncoming = incoming._eventId || "";
+      if (idExisting && idIncoming && idExisting !== idIncoming) {
+        // Explicit deterministic tie-breaker when two distinct events share equal revision.
+        existingIsNewer = idExisting > idIncoming;
+      }
+    }
+  }
+
+  const primary = existingIsNewer ? existing : incoming;
   const secondary = primary === incoming ? existing : incoming;
 
   const titleSlug = primary.titleSlug || secondary.titleSlug;
@@ -662,7 +745,9 @@ function combineEntries(existing, incoming) {
   const key =
     titleSlug ||
     (questionFrontendId ? `id:${questionFrontendId}` : relativePath);
-  const maxRev = Math.max(revExisting, revIncoming);
+
+  const effectiveRev = Math.max(revExisting, revIncoming);
+  const eventId = primary._eventId || secondary._eventId;
 
   return {
     key,
@@ -672,7 +757,8 @@ function combineEntries(existing, incoming) {
     difficulty,
     topicTags,
     relativePath,
-    ...(maxRev > 0 ? { _rev: maxRev } : {}),
+    ...(effectiveRev > 0 ? { _rev: effectiveRev } : {}),
+    ...(eventId ? { _eventId: eventId } : {}),
   };
 }
 
@@ -746,6 +832,26 @@ export function renderManagedSection(entries) {
       const difficultySuffix = entry.difficulty ? ` — ${entry.difficulty}` : "";
       lines.push(`- [${escapedLabel}](${entry.relativePath})${difficultySuffix}`);
     }
+  }
+
+  const revisions = {};
+  for (const entry of deduplicated) {
+    if (typeof entry._rev === "number" && Number.isFinite(entry._rev) && entry._rev > 0) {
+      const revKey = entry.questionFrontendId
+        ? `id:${entry.questionFrontendId}`
+        : entry.relativePath || entry.key;
+      revisions[revKey] = entry._eventId
+        ? { r: entry._rev, e: entry._eventId }
+        : entry._rev;
+    }
+  }
+  const revisionKeys = Object.keys(revisions).sort((a, b) => a.localeCompare(b));
+  if (revisionKeys.length > 0) {
+    const sortedRevisions = {};
+    for (const k of revisionKeys) {
+      sortedRevisions[k] = revisions[k];
+    }
+    lines.push("", `${REVISIONS_PREFIX}${JSON.stringify(sortedRevisions)}${REVISIONS_SUFFIX}`);
   }
 
   lines.push("", MANAGED_END);

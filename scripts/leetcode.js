@@ -99,6 +99,7 @@
           // Fallback: leave isCommentEnabled false if storage not accessible
         }
 
+        const sourceEvent = await GithubService.allocateSourceEventMeta();
         const userComment = isCommentEnabled ? await this.showCommentPopup() : "";
         await this.problem.ensureMetadata();
         this.problem.extractLanguageFromDOM();
@@ -106,7 +107,8 @@
         try {
           const result = await this.githubService.submitToGitHub(
             this.problem,
-            userComment
+            userComment,
+            sourceEvent
           );
           if (!result || result.reason === "already_in_progress") {
             return;

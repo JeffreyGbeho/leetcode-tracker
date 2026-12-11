@@ -502,7 +502,9 @@ export default class SyncService {
         const key =
           lastProblemObj.titleSlug ||
           `id:${lastProblemObj.questionFrontendId || lastProblemObj.slug}`;
+        const sourceEvent = await GithubService.allocateSourceEventMeta();
         this.syncedIndexEntries.set(key, {
+          ...sourceEvent,
           titleSlug: lastProblemObj.titleSlug,
           questionFrontendId: lastProblemObj.questionFrontendId,
           problemTitle: lastProblemObj.problemTitle,
