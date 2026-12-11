@@ -17,18 +17,60 @@ const PENDING_INDEX_STORAGE_KEY = "leetcode_tracker_pending_index_entries";
 const PENDING_EVENT_KEY_PREFIX = "leetcode_tracker_pending_evt_";
 let readmeWriteQueue = Promise.resolve();
 let lastAllocatedRevision = 0;
+let lastFallbackRevision = 0;
 let fallbackEventSeq = 0;
+
+/**
+ * Return current time in integer microseconds using high-resolution performance
+ * timing when available, falling back to millisecond-granular Date.now().
+ *
+ * @param {number} [nowMs] - Optional timestamp in milliseconds (for testing)
+ * @returns {number} Integer microsecond timestamp within Number.MAX_SAFE_INTEGER
+ */
+export function currentRevisionMicros(nowMs = undefined) {
+  if (typeof nowMs === "number" && Number.isFinite(nowMs)) {
+    return Math.floor(nowMs * 1000);
+  }
+  if (
+    typeof performance !== "undefined" &&
+    typeof performance.timeOrigin === "number" &&
+    Number.isFinite(performance.timeOrigin) &&
+    typeof performance.now === "function"
+  ) {
+    return Math.floor((performance.timeOrigin + performance.now()) * 1000);
+  }
+  return Date.now() * 1000;
+}
 
 /**
  * Allocate a strictly monotonic revision within the current runtime context.
  * In the background service worker, this acts as the single authoritative
  * revision allocator across extension tabs.
  *
+ * @param {number} [nowMs] - Optional timestamp in milliseconds
  * @returns {number} Monotonic revision number
  */
-export function allocateMonotonicRevision() {
-  lastAllocatedRevision = Math.max(Date.now() * 1000, lastAllocatedRevision + 1);
+export function allocateMonotonicRevision(nowMs = undefined) {
+  lastAllocatedRevision = Math.max(
+    currentRevisionMicros(nowMs),
+    lastAllocatedRevision + 1
+  );
   return lastAllocatedRevision;
+}
+
+/**
+ * Allocate a strictly monotonic high-resolution fallback revision when the
+ * background revision allocator is unreachable.
+ *
+ * @param {number} [nowMs] - Optional timestamp in milliseconds
+ * @returns {number} Monotonic fallback revision number
+ */
+export function allocateFallbackRevision(nowMs = undefined) {
+  lastFallbackRevision = Math.max(
+    currentRevisionMicros(nowMs),
+    lastFallbackRevision + 1
+  );
+  return lastFallbackRevision;
 }
 
 function createPendingRecordId() {
@@ -138,9 +180,9 @@ export default class GithubService {
       if (allocatedRev) {
         return createSourceEventMeta(allocatedRev);
       }
-      // Offline fallback when background allocator is unreachable: use wall-clock
-      // timestamp without per-context sequence offsets; ties break by _eventId.
-      return createSourceEventMeta(Date.now() * 1000);
+      // Offline fallback when background allocator is unreachable: use high-resolution
+      // timing without per-context sequence offsets; ties break by _eventId.
+      return createSourceEventMeta(allocateFallbackRevision());
     }
 
     return createSourceEventMeta(allocateMonotonicRevision());
@@ -216,6 +258,9 @@ export default class GithubService {
                 skipped: true,
                 reason: "duplicate_content",
                 indexUpdated: Boolean(indexResult?.updated),
+                ...(indexResult?.pendingConflicts
+                  ? { pendingConflicts: indexResult.pendingConflicts }
+                  : {}),
               };
             } catch (indexError) {
               return {
@@ -255,6 +300,9 @@ export default class GithubService {
           solutionSynced: true,
           skipped: false,
           indexUpdated: Boolean(indexResult?.updated),
+          ...(indexResult?.pendingConflicts
+            ? { pendingConflicts: indexResult.pendingConflicts }
+            : {}),
         };
       } catch (indexError) {
         return {
@@ -950,23 +998,55 @@ export default class GithubService {
   async cleanupAfterPublish({
     consumedEventRecords,
     consumedLegacyCounts,
-    allIncoming,
+    mergedEntries,
     versionedIncoming,
   }) {
     const appliedEventIds = new Set();
-    for (const r of consumedEventRecords || []) {
-      if (r.entry?._eventId) appliedEventIds.add(r.entry._eventId);
+    for (const entry of mergedEntries || []) {
+      if (entry?._eventId) {
+        appliedEventIds.add(entry._eventId);
+      }
     }
-    for (const e of versionedIncoming || []) {
-      if (e?._eventId) appliedEventIds.add(e._eventId);
+
+    const classifyEntry = (entry) => {
+      const match = (mergedEntries || []).find((e) => entriesMatch(e, entry));
+      if (!match) {
+        return "unmatched";
+      }
+      if (entry._eventId && appliedEventIds.has(entry._eventId)) {
+        return "applied";
+      }
+      const matchRev = match._rev || 0;
+      const entryRev = entry._rev || 0;
+      if (matchRev > entryRev) {
+        return "superseded";
+      }
+      if (
+        matchRev > 0 &&
+        matchRev === entryRev &&
+        match._eventId !== entry._eventId
+      ) {
+        return "conflict";
+      }
+      if (entryRev === 0 && matchRev === 0 && !entry._eventId) {
+        return "applied";
+      }
+      return "unmatched";
+    };
+
+    const keysToRemove = new Set();
+    const countedConflictIds = new Set();
+    let pendingConflicts = 0;
+
+    const recordsByKey = new Map();
+    for (const r of consumedEventRecords || []) {
+      if (r?.key && r?.entry) {
+        recordsByKey.set(r.key, r.entry);
+      }
     }
 
     try {
       if (typeof chrome !== "undefined" && chrome.storage?.local) {
-        const keysToRemove = new Set(
-          (consumedEventRecords || []).map((r) => r.key)
-        );
-
         let allData = null;
         try {
           allData = await chrome.storage.local.get(null);
@@ -976,38 +1056,65 @@ export default class GithubService {
 
         if (allData && typeof allData === "object") {
           for (const key of Object.keys(allData)) {
-            if (
-              !key.startsWith(PENDING_EVENT_KEY_PREFIX) ||
-              keysToRemove.has(key)
-            ) {
+            if (!key.startsWith(PENDING_EVENT_KEY_PREFIX)) {
               continue;
             }
             const pending = normalizeProblemEntry(allData[key]);
-            if (!pending) continue;
-
-            // Only delete if exact event identity was applied, or strictly
-            // superseded by a higher source revision for the same problem.
-            if (pending._eventId && appliedEventIds.has(pending._eventId)) {
-              keysToRemove.add(key);
-              continue;
-            }
-            const synced = allIncoming.find((s) => entriesMatch(pending, s));
-            if (synced && (synced._rev || 0) > (pending._rev || 0)) {
-              keysToRemove.add(key);
+            if (pending) {
+              recordsByKey.set(key, pending);
             }
           }
         }
+      }
+    } catch (_) {
+      // Fall back to consumedEventRecords classification if storage read fails.
+    }
 
-        if (keysToRemove.size > 0) {
-          await chrome.storage.local.remove(Array.from(keysToRemove));
+    for (const [key, pending] of recordsByKey.entries()) {
+      const status = classifyEntry(pending);
+      if (status === "applied" || status === "superseded") {
+        keysToRemove.add(key);
+      } else if (status === "conflict") {
+        pendingConflicts += 1;
+        if (pending._eventId) {
+          countedConflictIds.add(pending._eventId);
         }
+      }
+    }
+
+    try {
+      if (
+        typeof chrome !== "undefined" &&
+        chrome.storage?.local &&
+        keysToRemove.size > 0
+      ) {
+        await chrome.storage.local.remove(Array.from(keysToRemove));
       }
     } catch (_) {
       // Storage cleanup failure is tolerated: published README revision
       // metadata prevents stale entries from rolling back future updates.
     }
 
+    const unappliedIncoming = [];
+    for (const inc of versionedIncoming || []) {
+      const status = classifyEntry(inc);
+      if (status !== "applied" && status !== "superseded") {
+        unappliedIncoming.push(inc);
+        if (
+          status === "conflict" &&
+          (!inc._eventId || !countedConflictIds.has(inc._eventId))
+        ) {
+          pendingConflicts += 1;
+          if (inc._eventId) {
+            countedConflictIds.add(inc._eventId);
+          }
+        }
+      }
+    }
+
     await this.cleanupLegacyArray(consumedLegacyCounts);
+
+    return { pendingConflicts, unappliedIncoming };
   }
 
   isNonRetryableReadmeStatus(status) {
@@ -1135,12 +1242,32 @@ export default class GithubService {
           const nextReadme = mergeReadmeContent(existingContent, mergedEntries);
 
           if (existingContent !== null && nextReadme === existingContent) {
-            await this.cleanupAfterPublish({
+            const cleanup = await this.cleanupAfterPublish({
               consumedEventRecords,
               consumedLegacyCounts,
-              allIncoming,
+              mergedEntries,
               versionedIncoming,
             });
+            if (cleanup.unappliedIncoming.length > 0) {
+              const persistRes = await this.persistPendingEvents(
+                cleanup.unappliedIncoming
+              );
+              if (!persistRes.ok) {
+                const err = new Error(
+                  `Failed to persist unapplied conflict event (pending persistence failed: ${persistRes.error})`
+                );
+                err.persisted = false;
+                err.persistError = persistRes.error;
+                throw err;
+              }
+            }
+            if (cleanup.pendingConflicts > 0) {
+              return {
+                updated: false,
+                upToDate: false,
+                pendingConflicts: cleanup.pendingConflicts,
+              };
+            }
             return { updated: false, upToDate: true };
           }
 
@@ -1156,13 +1283,31 @@ export default class GithubService {
           const putResponse = await this.fetchWithAuth(url, "PUT", putBody);
 
           if (putResponse.ok) {
-            await this.cleanupAfterPublish({
+            const cleanup = await this.cleanupAfterPublish({
               consumedEventRecords,
               consumedLegacyCounts,
-              allIncoming,
+              mergedEntries,
               versionedIncoming,
             });
-            return { updated: true };
+            if (cleanup.unappliedIncoming.length > 0) {
+              const persistRes = await this.persistPendingEvents(
+                cleanup.unappliedIncoming
+              );
+              if (!persistRes.ok) {
+                const err = new Error(
+                  `Failed to persist unapplied conflict event (pending persistence failed: ${persistRes.error})`
+                );
+                err.persisted = false;
+                err.persistError = persistRes.error;
+                throw err;
+              }
+            }
+            return {
+              updated: true,
+              ...(cleanup.pendingConflicts > 0
+                ? { pendingConflicts: cleanup.pendingConflicts }
+                : {}),
+            };
           }
 
           const errorData = await putResponse.json().catch(() => ({}));
@@ -1182,6 +1327,9 @@ export default class GithubService {
           );
         }
       } catch (error) {
+        if (error?.persisted === false) {
+          throw error;
+        }
         const incomingRes = await this.persistPendingEvents(versionedIncoming);
         let legacyOk = true;
         let legacyErr = "";
@@ -1195,7 +1343,7 @@ export default class GithubService {
         }
         const persisted = incomingRes.ok && legacyOk;
         error.persisted = persisted;
-        if (!persisted) {
+        if (!persisted && !String(error.message || "").includes("pending persistence failed")) {
           const persistError = incomingRes.error || legacyErr;
           error.persistError = persistError;
           error.message = `${error.message} (pending persistence failed: ${persistError})`;

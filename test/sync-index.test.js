@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import GithubService from "../scripts/services/github-service.js";
+import GithubService, {
+  allocateFallbackRevision,
+} from "../scripts/services/github-service.js";
 import LeetCodeService from "../scripts/services/leetcode-service.js";
 import SyncService from "../scripts/services/sync-service.js";
 import Problem from "../scripts/models/problem.js";
@@ -1261,19 +1263,17 @@ test("delayed stale pending write with new _pendingId never rolls back on PUT su
   let shouldFailPut = false;
 
   const injectDelayedStalePending = () => {
-    store.leetcode_tracker_pending_index_entries = [
-      {
-        key: "two-sum",
-        titleSlug: "two-sum",
-        questionFrontendId: "1",
-        title: "Two Sum",
-        difficulty: "Easy",
-        topicTags: [{ name: "Array", slug: "array" }],
-        relativePath: "./1-OldPath/",
-        _pendingId: "delayed-fresh-looking-pending-id",
-        _rev: 1,
-      },
-    ];
+    store["leetcode_tracker_pending_evt_delayed"] = {
+      key: "two-sum",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      title: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      relativePath: "./1-OldPath/",
+      _eventId: "delayed-fresh-looking-pending-id",
+      _rev: 1,
+    };
   };
 
   global.fetch = async (url, options = {}) => {
@@ -1328,6 +1328,7 @@ test("delayed stale pending write with new _pendingId never rolls back on PUT su
         ],
         folderName: "1-NewPath",
         _rev: 2,
+        _eventId: "evt-rev-2",
       },
     ])
   );
@@ -1350,6 +1351,7 @@ test("delayed stale pending write with new _pendingId never rolls back on PUT su
       ],
       folderName: "1-NewPath",
       _rev: 2,
+      _eventId: "evt-rev-2",
     },
   ]);
   assert.equal((await githubService.readPendingIndexEntries()).length, 0);
@@ -2426,4 +2428,338 @@ test("Priority 4: persistPendingEvents and background delegation report storage 
     delete global.window;
     delete global.document;
   }
+});
+
+test("equal-rev lower-ID event arriving during PUT stays pending and is cleared when a higher-rev event arrives", async () => {
+  createMockChromeStorage();
+  const repoFiles = new Map();
+  let injectDuringPut = false;
+
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return repoFiles.has("README.md")
+        ? jsonResponse(200, repoFiles.get("README.md"))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      if (injectDuringPut) {
+        injectDuringPut = false;
+        await new GithubService().persistPendingEvents([
+          {
+            _rev: 1000,
+            _eventId: "evt-a-later-but-lower",
+            titleSlug: "two-sum",
+            questionFrontendId: "1",
+            problemTitle: "Two Sum",
+            difficulty: "Easy",
+            topicTags: [
+              { name: "Array", slug: "array" },
+              { name: "Hash Table", slug: "hash-table" },
+            ],
+            folderName: "1-LaterLowerPath",
+          },
+        ]);
+      }
+      const body = JSON.parse(options.body);
+      repoFiles.set("README.md", {
+        content: body.content,
+        sha: `sha-${repoFiles.size + 1}`,
+      });
+      return jsonResponse(200, {});
+    }
+  };
+
+  const svc = new GithubService();
+  await svc.init();
+
+  // First PUT publishes higher-ID equal-rev event while lower-ID event arrives mid-PUT
+  injectDuringPut = true;
+  const firstRes = await svc.updateRootReadmeIndex([
+    {
+      _rev: 1000,
+      _eventId: "evt-z-older-higher",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      folderName: "1-OlderHigherPath",
+    },
+  ]);
+  assert.equal(firstRes.updated, true);
+  assert.equal(firstRes.pendingConflicts, 1);
+
+  const pendingAfterFirst = await svc.readPendingIndexEntries();
+  assert.equal(pendingAfterFirst.length, 1);
+  assert.equal(pendingAfterFirst[0]._eventId, "evt-a-later-but-lower");
+
+  // Second updateRootReadmeIndex([]) must NOT delete the conflict or claim upToDate: true
+  const secondRes = await svc.updateRootReadmeIndex([]);
+  assert.equal(secondRes.updated, false);
+  assert.equal(secondRes.upToDate, false);
+  assert.equal(secondRes.pendingConflicts, 1);
+  const pendingAfterSecond = await svc.readPendingIndexEntries();
+  assert.equal(pendingAfterSecond.length, 1);
+  assert.equal(pendingAfterSecond[0]._eventId, "evt-a-later-but-lower");
+
+  // Strictly higher-rev event arrives -> applies and clears the old equal-rev conflict
+  const thirdRes = await svc.updateRootReadmeIndex([
+    {
+      _rev: 2000,
+      _eventId: "evt-higher-rev",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [
+        { name: "Array", slug: "array" },
+        { name: "Hash Table", slug: "hash-table" },
+      ],
+      folderName: "1-ResolvedPath",
+    },
+  ]);
+  assert.equal(thirdRes.updated, true);
+  assert.equal(thirdRes.pendingConflicts, undefined);
+  assert.equal((await svc.readPendingIndexEntries()).length, 0);
+
+  const finalReadme = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(finalReadme.includes("./1-ResolvedPath/"));
+  assert.ok(finalReadme.includes("### Hash Table"));
+});
+
+test("direct equal-rev lower-ID incoming event is persisted for retry and surfaces failure when storage rejects", async () => {
+  const store = createMockChromeStorage();
+  const repoFiles = new Map();
+
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return repoFiles.has("README.md")
+        ? jsonResponse(200, repoFiles.get("README.md"))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    const body = JSON.parse(options.body);
+    repoFiles.set("README.md", {
+      content: body.content,
+      sha: `sha-${repoFiles.size + 1}`,
+    });
+    return jsonResponse(200, {});
+  };
+
+  const svc = new GithubService();
+  await svc.init();
+
+  // Publish higher-ID event at rev 1000
+  await svc.updateRootReadmeIndex([
+    {
+      _rev: 1000,
+      _eventId: "evt-z-published",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [{ name: "Array", slug: "array" }],
+      folderName: "1-PublishedPath",
+    },
+  ]);
+
+  // Direct incoming lower-ID equal-rev event must be persisted and not claim upToDate: true
+  const lowerRes = await svc.updateRootReadmeIndex([
+    {
+      _rev: 1000,
+      _eventId: "evt-a-direct-loser",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [
+        { name: "Array", slug: "array" },
+        { name: "Hash Table", slug: "hash-table" },
+      ],
+      folderName: "1-DirectLoserPath",
+    },
+  ]);
+  assert.equal(lowerRes.updated, false);
+  assert.equal(lowerRes.upToDate, false);
+  assert.equal(lowerRes.pendingConflicts, 1);
+
+  const pending = await svc.readPendingIndexEntries();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]._eventId, "evt-a-direct-loser");
+
+  // If persistence fails while storing an unapplied direct incoming loser, surface persisted: false
+  for (const k of Object.keys(store)) {
+    if (k.startsWith("leetcode_tracker_pending_")) delete store[k];
+  }
+  const origSet = global.chrome.storage.local.set;
+  global.chrome.storage.local.set = async () => {
+    throw new Error("Disk full");
+  };
+  try {
+    let caught = null;
+    try {
+      await svc.updateRootReadmeIndex([
+        {
+          _rev: 1000,
+          _eventId: "evt-a-direct-loser-2",
+          titleSlug: "two-sum",
+          questionFrontendId: "1",
+          problemTitle: "Two Sum",
+          difficulty: "Easy",
+          topicTags: [{ name: "Array", slug: "array" }],
+          folderName: "1-DirectLoserPath2",
+        },
+      ]);
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught);
+    assert.equal(caught.persisted, false);
+    assert.ok(caught.message.includes("Disk full"));
+  } finally {
+    global.chrome.storage.local.set = origSet;
+  }
+});
+
+test("allocateFallbackRevision orders sub-millisecond timestamps and two-context fallback applies later event", async () => {
+  const rev1 = allocateFallbackRevision(1700000000000.1);
+  const rev2 = allocateFallbackRevision(1700000000000.2);
+  assert.ok(Number.isSafeInteger(rev1));
+  assert.ok(Number.isSafeInteger(rev2));
+  assert.ok(rev2 > rev1);
+
+  // Simulate two independent offline content contexts falling back within the same millisecond
+  createMockChromeStorage();
+  const repoFiles = new Map();
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return repoFiles.has("README.md")
+        ? jsonResponse(200, repoFiles.get("README.md"))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    const body = JSON.parse(options.body);
+    repoFiles.set("README.md", {
+      content: body.content,
+      sha: `sha-${repoFiles.size + 1}`,
+    });
+    return jsonResponse(200, {});
+  };
+
+  const origPerf = global.performance;
+  let perfNow = 100.1;
+  global.performance = {
+    timeOrigin: 1700000000000,
+    now: () => perfNow,
+  };
+  global.window = { location: { href: "https://leetcode.com/problems/two-sum/" } };
+  global.document = {};
+  global.chrome.runtime.sendMessage = (_msg, cb) => cb(undefined);
+
+  try {
+    const evtCtxA = await GithubService.allocateSourceEventMeta({ timeoutMs: 10 });
+    perfNow = 100.25; // Later in the exact same millisecond
+    const evtCtxB = await GithubService.allocateSourceEventMeta({ timeoutMs: 10 });
+    assert.ok(evtCtxB._rev > evtCtxA._rev);
+
+    delete global.window;
+    delete global.document;
+
+    const svc = new GithubService();
+    await svc.init();
+    await svc.updateRootReadmeIndex([
+      {
+        ...evtCtxA,
+        titleSlug: "two-sum",
+        questionFrontendId: "1",
+        problemTitle: "Two Sum",
+        difficulty: "Easy",
+        topicTags: [{ name: "Array", slug: "array" }],
+        folderName: "1-EarlierPath",
+      },
+    ]);
+    await svc.updateRootReadmeIndex([
+      {
+        ...evtCtxB,
+        titleSlug: "two-sum",
+        questionFrontendId: "1",
+        problemTitle: "Two Sum",
+        difficulty: "Easy",
+        topicTags: [
+          { name: "Array", slug: "array" },
+          { name: "Hash Table", slug: "hash-table" },
+        ],
+        folderName: "1-LaterPath",
+      },
+    ]);
+
+    const readme = base64ToUtf8(repoFiles.get("README.md").content);
+    assert.ok(readme.includes("./1-LaterPath/"));
+    assert.ok(!readme.includes("./1-EarlierPath/"));
+  } finally {
+    global.performance = origPerf;
+    delete global.window;
+    delete global.document;
+  }
+});
+
+test("legacy numeric REVISIONS entry allows equal-rev _eventId incoming event to apply cleanly without conflict", async () => {
+  createMockChromeStorage();
+  const legacyNumericReadme = [
+    MANAGED_START,
+    "## LeetCode Solutions Index",
+    "",
+    "_This section is automatically generated by LeetCode Tracker. Do not edit between these markers._",
+    "",
+    "### Array",
+    "- [1. Two Sum](./1-LegacyPath/) — Easy",
+    "",
+    '<!-- LEETCODE-TRACKER:REVISIONS {"id:1":1000} -->',
+    "",
+    MANAGED_END,
+    "",
+  ].join("\n");
+
+  const repoFiles = new Map([
+    ["README.md", { content: utf8ToBase64(legacyNumericReadme), sha: "sha-legacy" }],
+  ]);
+
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    if (method === "GET") {
+      return jsonResponse(200, repoFiles.get("README.md"));
+    }
+    const body = JSON.parse(options.body);
+    repoFiles.set("README.md", {
+      content: body.content,
+      sha: "sha-upgraded",
+    });
+    return jsonResponse(200, {});
+  };
+
+  const svc = new GithubService();
+  await svc.init();
+  const res = await svc.updateRootReadmeIndex([
+    {
+      _rev: 1000,
+      _eventId: "evt-a-upgraded",
+      titleSlug: "two-sum",
+      questionFrontendId: "1",
+      problemTitle: "Two Sum",
+      difficulty: "Easy",
+      topicTags: [
+        { name: "Array", slug: "array" },
+        { name: "Hash Table", slug: "hash-table" },
+      ],
+      folderName: "1-TwoSum",
+    },
+  ]);
+
+  assert.equal(res.updated, true);
+  assert.equal(res.pendingConflicts, undefined);
+  assert.equal((await svc.readPendingIndexEntries()).length, 0);
+  const updatedReadme = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(updatedReadme.includes("./1-TwoSum/"));
+  assert.ok(updatedReadme.includes('"e":"evt-a-upgraded"'));
 });
