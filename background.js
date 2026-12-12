@@ -1,6 +1,9 @@
 import { ENV } from "./environment.js";
 import LeetCodeService from "./scripts/services/leetcode-service.js";
 import SyncService from "./scripts/services/sync-service.js";
+import RepoGithubService, {
+  allocateMonotonicRevision,
+} from "./scripts/services/github-service.js";
 
 /**
  * Manages LeetCode problem statistics and synchronization state.
@@ -248,8 +251,18 @@ class LeetCodeTrackerController {
           const result = await chrome.storage.local.get(request.properties);
           sendResponse(result);
         },
-        saveUserInfos: () => {
-          this.saveUserInfos(request);
+        saveUserInfos: async () => {
+          await this.saveUserInfos(request);
+          sendResponse({ success: true });
+        },
+        authCompleted: async () => {
+          try {
+            if (typeof chrome.action?.openPopup === "function") {
+              await chrome.action.openPopup();
+            }
+          } catch (_) {
+            // Ignore if popup cannot be opened programmatically
+          }
           sendResponse({ success: true });
         },
         syncSolvedProblems: () => {
@@ -260,6 +273,36 @@ class LeetCodeTrackerController {
           // Always recalculate counter when popup requests stats
           this.initCounter();
           sendResponse(null); // Send null initially, updated stats will be broadcast
+        },
+        allocateSourceRevision: () => {
+          sendResponse({ revision: allocateMonotonicRevision() });
+        },
+        updateTopicIndex: async () => {
+          const githubService = new RepoGithubService();
+          try {
+            await githubService.init();
+            const result = await githubService.updateRootReadmeIndex(
+              request.entries || []
+            );
+            sendResponse({ handled: true, success: true, result });
+          } catch (error) {
+            let persisted = error?.persisted;
+            let persistError = error?.persistError;
+            if (persisted === undefined) {
+              const persistRes = await githubService.persistPendingEvents(
+                request.entries || []
+              );
+              persisted = persistRes.ok;
+              persistError = persistRes.error;
+            }
+            sendResponse({
+              handled: true,
+              success: false,
+              persisted: Boolean(persisted),
+              ...(persistError ? { persistError } : {}),
+              error: error.message,
+            });
+          }
         },
       };
 
@@ -278,7 +321,7 @@ class LeetCodeTrackerController {
    * @param {Object} request - Request object containing username and token
    */
   saveUserInfos(request) {
-    chrome.storage.local.set({
+    return chrome.storage.local.set({
       leetcode_tracker_username: request.username,
       leetcode_tracker_token: request.token,
     });

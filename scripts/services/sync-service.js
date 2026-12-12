@@ -3,6 +3,10 @@ import GithubService from "./github-service.js";
 import Problem from "../models/problem.js";
 import LanguageUtils from "../utils/language-utils.js";
 import ReadmeUtils from "../utils/readme-utils.js";
+import {
+  buildProblemFolderSlug,
+  formatLegacyProblemFolderName,
+} from "../utils/topic-index-utils.js";
 
 /**
  * Service responsible for synchronizing LeetCode solutions with GitHub repository.
@@ -33,6 +37,7 @@ export default class SyncService {
     // GitHub operations queue to prevent concurrent conflicts
     this.githubQueue = [];
     this.githubProcessing = false;
+    this.syncedIndexEntries = new Map();
   }
 
   /**
@@ -75,6 +80,7 @@ export default class SyncService {
     this.retryCount = 0;
     this.githubQueue = [];
     this.githubProcessing = false;
+    this.syncedIndexEntries = new Map();
 
     try {
       const solvedProblems = await this.leetcodeService.getSolvedProblems();
@@ -85,8 +91,24 @@ export default class SyncService {
 
       await this.waitForGithubQueueCompletion();
 
-      const allProcessed = this.stats.processed === this.stats.total;
-      const successMessage = `Synchronization completed. Total: ${this.stats.total}, New files: ${this.stats.synced}, Already existed: ${this.stats.skipped}, Failed: ${this.stats.failed}, Processed: ${this.stats.processed}`;
+      let indexUpdateError = null;
+      try {
+        await this.processGithubOperation(async () => {
+          const githubService = new GithubService();
+          await githubService.init();
+          await githubService.updateRootReadmeIndex(
+            Array.from(this.syncedIndexEntries.values())
+          );
+        });
+      } catch (indexError) {
+        indexUpdateError = indexError.message;
+      }
+
+      const allProcessed = this.stats.processed === this.stats.total && !indexUpdateError;
+      const baseMessage = `Synchronization completed. Total: ${this.stats.total}, New files: ${this.stats.synced}, Already existed: ${this.stats.skipped}, Failed: ${this.stats.failed}, Processed: ${this.stats.processed}`;
+      const successMessage = indexUpdateError
+        ? `${baseMessage} (Topic index update failed: ${indexUpdateError})`
+        : baseMessage;
 
       try {
         await chrome.storage.local.set({
@@ -385,6 +407,8 @@ export default class SyncService {
       let totalFilesForProblem = 0;
       let readme = "";
       let lastProblemObj = null;
+      let anySolutionConfirmed = false;
+      let resolvedFolderSlug = null;
 
       for (const lang in submissionsByLanguage) {
         const submission = submissionsByLanguage[lang];
@@ -394,7 +418,26 @@ export default class SyncService {
         // README uses; questionId is an internal database id that drifts from it.
         const questionNumber =
           submission.questionFrontendId || submission.questionId;
-        problemObj.slug = `${questionNumber}-${submission.title}`;
+        problemObj.titleSlug = submission.titleSlug || titleSlug;
+        problemObj.questionFrontendId = questionNumber;
+        problemObj.problemTitle =
+          submission.problemTitle || problem.stat?.question__title || "";
+        const canonicalSlug = buildProblemFolderSlug(
+          questionNumber,
+          problemObj.titleSlug,
+          `${questionNumber}-${submission.title}`
+        );
+        const legacySlug =
+          questionNumber && problemObj.problemTitle
+            ? formatLegacyProblemFolderName(
+                `${questionNumber}. ${problemObj.problemTitle}`
+              )
+            : "";
+        problemObj.legacySlug = legacySlug;
+        problemObj.slug = resolvedFolderSlug || canonicalSlug;
+        problemObj.topicTags = Array.isArray(submission.topicTags)
+          ? submission.topicTags
+          : [];
         problemObj.difficulty = this.difficultyLevelToString(
           problem.difficulty.level
         );
@@ -419,6 +462,11 @@ export default class SyncService {
           githubService.problem = problemObj;
 
           await githubService.init();
+          if (!resolvedFolderSlug) {
+            resolvedFolderSlug = await githubService.resolveExistingFolderSlug();
+          }
+          problemObj.slug = resolvedFolderSlug;
+
           const fileExists = await githubService.checkFileExistence(true);
 
           if (!fileExists) {
@@ -428,6 +476,7 @@ export default class SyncService {
           return false;
         });
 
+        anySolutionConfirmed = true;
         if (fileCreated) {
           newFilesCreated++;
         }
@@ -447,6 +496,22 @@ export default class SyncService {
         if (readmeCreated) {
           newFilesCreated++;
         }
+      }
+
+      if (anySolutionConfirmed && lastProblemObj) {
+        const key =
+          lastProblemObj.titleSlug ||
+          `id:${lastProblemObj.questionFrontendId || lastProblemObj.slug}`;
+        const sourceEvent = await GithubService.allocateSourceEventMeta();
+        this.syncedIndexEntries.set(key, {
+          ...sourceEvent,
+          titleSlug: lastProblemObj.titleSlug,
+          questionFrontendId: lastProblemObj.questionFrontendId,
+          problemTitle: lastProblemObj.problemTitle,
+          difficulty: lastProblemObj.difficulty,
+          topicTags: lastProblemObj.topicTags,
+          folderName: lastProblemObj.slug,
+        });
       }
 
       // Update statistics based on processing results

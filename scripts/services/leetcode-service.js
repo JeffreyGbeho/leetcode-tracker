@@ -1,3 +1,5 @@
+import { kebabToPascalCase } from "../utils/topic-index-utils.js";
+
 /**
  * Service for interacting with LeetCode's API to fetch problem data and submissions.
  * Handles authentication, rate limiting, and data transformation for synchronization.
@@ -299,6 +301,10 @@ export default class LeetCodeService {
       difficulty
       content
       hasFrontendPreview
+      topicTags {
+        name
+        slug
+      }
     }
     notes
     flagType
@@ -374,6 +380,13 @@ export default class LeetCodeService {
           continue;
         }
 
+        const questionTags = Array.isArray(details.question?.topicTags)
+          ? details.question.topicTags
+          : [];
+        const submissionTags = Array.isArray(details.topicTags)
+          ? details.topicTags
+          : [];
+
         result[lang] = {
           questionId: details.question.questionId,
           questionFrontendId: details.question.questionFrontendId,
@@ -382,6 +395,7 @@ export default class LeetCodeService {
           problemTitle: details.question.title,
           titleSlug: details.question.titleSlug,
           difficulty: details.question.difficulty,
+          topicTags: questionTags.length > 0 ? questionTags : submissionTags,
           // Null for premium problems when the user has no active subscription.
           content: details.question.content,
           status_display: "Accepted",
@@ -399,6 +413,81 @@ export default class LeetCodeService {
       return result;
     } catch (error) {
       throw error;
+    }
+  }
+
+  /**
+   * Fetch question metadata (including official topic tags) from LeetCode GraphQL.
+   * Safe for live-submission enrichment: uses a bounded timeout and returns
+   * null on timeout or network/API failures.
+   *
+   * @param {string} titleSlug - LeetCode problem titleSlug
+   * @param {Object} [options] - Optional settings
+   * @param {number} [options.timeoutMs=5000] - Request timeout in milliseconds
+   * @returns {Promise<Object|null>} Question metadata or null
+   */
+  async fetchQuestionMetadata(titleSlug, { timeoutMs = 5000 } = {}) {
+    if (!titleSlug || typeof fetch !== "function") {
+      return null;
+    }
+
+    const controller =
+      typeof AbortController === "function" ? new AbortController() : null;
+    const timeoutId =
+      controller && timeoutMs > 0
+        ? setTimeout(() => controller.abort(), timeoutMs)
+        : null;
+
+    try {
+      const response = await fetch("https://leetcode.com/graphql", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        ...(controller ? { signal: controller.signal } : {}),
+        body: JSON.stringify({
+          query: `
+            query questionData($titleSlug: String!) {
+              question(titleSlug: $titleSlug) {
+                questionId
+                questionFrontendId
+                title
+                titleSlug
+                difficulty
+                topicTags {
+                  name
+                  slug
+                }
+              }
+            }
+          `,
+          variables: { titleSlug },
+        }),
+      });
+
+      if (!response.ok) {
+        return null;
+      }
+
+      const data = await response.json();
+      const question = data?.data?.question;
+      if (!question) {
+        return null;
+      }
+
+      return {
+        questionId: question.questionId || "",
+        questionFrontendId: question.questionFrontendId || "",
+        title: question.title || "",
+        titleSlug: question.titleSlug || titleSlug,
+        difficulty: question.difficulty || "",
+        topicTags: Array.isArray(question.topicTags) ? question.topicTags : [],
+      };
+    } catch (_) {
+      return null;
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
     }
   }
 
@@ -422,12 +511,6 @@ export default class LeetCodeService {
    * @returns {string} PascalCase converted string
    */
   kebabToPascalCase(str) {
-    const words = str.split("-");
-
-    const capitalizedWords = words.map(
-      (word) => word.charAt(0).toUpperCase() + word.slice(1)
-    );
-
-    return capitalizedWords.join("");
+    return kebabToPascalCase(str);
   }
 }

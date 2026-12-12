@@ -1,14 +1,26 @@
 import LanguageUtils from "../utils/language-utils.js";
+import LeetCodeService from "../services/leetcode-service.js";
+import {
+  buildProblemFolderSlug,
+  formatLegacyProblemFolderName,
+} from "../utils/topic-index-utils.js";
 
 export default class Problem {
   constructor() {
     this.slug = "";
+    this.legacySlug = "";
+    this.titleSlug = "";
+    this.questionFrontendId = "";
+    this.problemTitle = "";
     this.difficulty = "";
     this.description = "";
+    this.topicTags = [];
     this.problemUrl = "";
     this.code = "";
     this.language = {};
     this.loadToken = 0;
+    this.metadataLoaded = false;
+    this.metadataPromise = null;
   }
 
   /**
@@ -19,8 +31,15 @@ export default class Problem {
    */
   loadProblemFromDOM() {
     this.slug = "";
+    this.legacySlug = "";
+    this.titleSlug = "";
+    this.questionFrontendId = "";
+    this.problemTitle = "";
     this.difficulty = "";
     this.description = "";
+    this.topicTags = [];
+    this.metadataLoaded = false;
+    this.metadataPromise = null;
 
     const url = this.getDescriptionUrl();
 
@@ -31,19 +50,117 @@ export default class Problem {
     return this.extractProblemInfos(url);
   }
 
-  getDescriptionUrl() {
-    const url = window.location.href;
-
-    if (url.includes("leetcode.com/problems/")) {
-      const problemName = url
-        .replace("https://leetcode.com/problems/", "")
-        .split("/")[0];
-
-      this.problemUrl = `/problems/${problemName}/`;
-      return `https://leetcode.com/problems/${problemName}/description/`;
+  async fetchGraphQLMetadata(titleSlug, expectedToken = this.loadToken, options = {}) {
+    if (!titleSlug) {
+      return null;
     }
 
-    return "";
+    const leetcodeService = new LeetCodeService();
+    const metadata = await leetcodeService.fetchQuestionMetadata(titleSlug, options);
+
+    if (!metadata || expectedToken !== this.loadToken) {
+      return null;
+    }
+
+    if (metadata.questionFrontendId) {
+      this.questionFrontendId = metadata.questionFrontendId;
+    }
+    if (metadata.title) {
+      this.problemTitle = metadata.title;
+    }
+    if (metadata.titleSlug) {
+      this.titleSlug = metadata.titleSlug;
+    }
+    if (metadata.difficulty && !this.difficulty) {
+      this.difficulty = metadata.difficulty;
+    }
+    if (Array.isArray(metadata.topicTags) && metadata.topicTags.length > 0) {
+      this.topicTags = metadata.topicTags;
+    }
+
+    this.applyCanonicalFolderSlug();
+    return metadata;
+  }
+
+  applyCanonicalFolderSlug() {
+    if (!this.legacySlug && this.slug) {
+      this.legacySlug = this.slug;
+    }
+    if (!this.questionFrontendId && this.slug) {
+      const idMatch = this.slug.match(/^(\d+)-/);
+      if (idMatch) {
+        this.questionFrontendId = idMatch[1];
+      }
+    }
+    if (this.questionFrontendId && this.titleSlug) {
+      this.slug = buildProblemFolderSlug(
+        this.questionFrontendId,
+        this.titleSlug,
+        this.slug
+      );
+    }
+  }
+
+  async ensureMetadata(options = {}) {
+    if (!this.titleSlug) {
+      this.getDescriptionUrl();
+    }
+    this.applyCanonicalFolderSlug();
+
+    if (this.metadataLoaded || !this.titleSlug) {
+      return null;
+    }
+
+    if (this.metadataPromise) {
+      return this.metadataPromise;
+    }
+
+    const expectedToken = this.loadToken;
+    const promise = (async () => {
+      try {
+        const metadata = await this.fetchGraphQLMetadata(
+          this.titleSlug,
+          expectedToken,
+          options
+        );
+        if (metadata && expectedToken === this.loadToken) {
+          this.metadataLoaded = true;
+        }
+        return metadata;
+      } finally {
+        if (this.metadataPromise === promise) {
+          this.metadataPromise = null;
+        }
+      }
+    })();
+
+    this.metadataPromise = promise;
+    return promise;
+  }
+
+  getDescriptionUrl() {
+    const rawUrl = window?.location?.href || "";
+
+    if (!rawUrl.includes("leetcode.com/problems/")) {
+      return "";
+    }
+
+    let pathname = "";
+    try {
+      pathname = new URL(rawUrl).pathname;
+    } catch (_) {
+      pathname = rawUrl.replace(/^https?:\/\/[^/]+/i, "").split(/[?#]/)[0];
+    }
+
+    const match = pathname.match(/\/problems\/([^/?#]+)/i);
+    const problemSlug = match ? match[1].trim() : "";
+    if (!problemSlug) {
+      return "";
+    }
+
+    this.titleSlug = problemSlug;
+    this.problemUrl = `/problems/${problemSlug}/`;
+    return `https://leetcode.com/problems/${problemSlug}/description/`;
   }
 
   extractLanguageFromDOM() {
@@ -128,7 +245,18 @@ export default class Problem {
     );
 
     if (problemNameSelector) {
-      this.slug = this.formatProblemName(problemNameSelector.textContent);
+      const rawText = problemNameSelector.textContent || "";
+      const idTitleMatch = rawText.trim().match(/^(\d+)\.\s*(.+)$/);
+      if (idTitleMatch) {
+        if (!this.questionFrontendId) {
+          this.questionFrontendId = idTitleMatch[1];
+        }
+        if (!this.problemTitle) {
+          this.problemTitle = idTitleMatch[2].trim();
+        }
+      }
+      this.slug = this.formatProblemName(rawText);
+      this.legacySlug = this.slug;
     }
   }
 
@@ -158,18 +286,6 @@ export default class Problem {
   }
 
   formatProblemName(problemName) {
-    if (!problemName) {
-      return "";
-    }
-
-    let formatted = problemName.toString().trim();
-
-    formatted = formatted.replace(/\./g, "-").replace(/\s+/g, "");
-
-    formatted = formatted.replace(/^[\/\-_]+|[\/\-_]+$/g, '');
-
-    formatted = formatted.replace(/\//g, '-');
-
-    return formatted;
+    return formatLegacyProblemFolderName(problemName);
   }
 }
