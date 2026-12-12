@@ -1,66 +1,112 @@
-﻿<h1 align="center">
-  <a href="https://chromewebstore.google.com/detail/leetcode-tracker/bnhnpmglielpbmnnhhbcfnljhijfppbm">Leetcode Tracker</a> - Automatically sync your leetcode submission to GitHub.
-  <br>
-  <br>
-</h1>
+﻿# LeetCode Tracker
 
-<div align="center">
-  <a href="https://chromewebstore.google.com/detail/mojbjmadgddjbhokmpgnceiplpdkaodj" rel="Download leetcode tracker extension"><img src="https://embedsignage.com/wp-content/uploads/2016/04/embed-signage-chromeos-web-store-button.png" alt="Leetcode tracker extension chrome store" width="300" /></a>
-</div>
+A Chrome extension that commits your accepted LeetCode solutions to a GitHub repository, automatically.
 
-## What is Leetcode Tracker?
+[![CI](https://github.com/JeffreyGbeho/leetcode-tracker/actions/workflows/ci.yml/badge.svg)](https://github.com/JeffreyGbeho/leetcode-tracker/actions/workflows/ci.yml)
+[![Chrome Web Store version](https://img.shields.io/chrome-web-store/v/mojbjmadgddjbhokmpgnceiplpdkaodj)](https://chromewebstore.google.com/detail/leetcode-tracker/mojbjmadgddjbhokmpgnceiplpdkaodj)
+[![Chrome Web Store users](https://img.shields.io/chrome-web-store/users/mojbjmadgddjbhokmpgnceiplpdkaodj)](https://chromewebstore.google.com/detail/leetcode-tracker/mojbjmadgddjbhokmpgnceiplpdkaodj)
+[![Chrome Web Store rating](https://img.shields.io/chrome-web-store/rating/mojbjmadgddjbhokmpgnceiplpdkaodj)](https://chromewebstore.google.com/detail/leetcode-tracker/mojbjmadgddjbhokmpgnceiplpdkaodj)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-<p>A chrome extension that automatically pushes your code to GitHub when you pass all tests on a <a href="http://leetcode.com/problems/">Leetcode problem</a>. </p>
+**[Install from the Chrome Web Store](https://chromewebstore.google.com/detail/leetcode-tracker/mojbjmadgddjbhokmpgnceiplpdkaodj)**
 
-## Why Leetcode Tracker?
+## What it does
 
-<p> <strong>1.</strong> Recruiters <em>want</em> to see your contributions to the Open Source community, be it through side projects, solving algorithms/data-structures, or contributing to existing OS projects.<br>
-As of now, GitHub is developers' #1 portfolio. Leetcode Tracker just makes it much easier (autonomous) to keep track of progress and contributions on the largest network of engineering community, GitHub.</p>
+Solve a problem on LeetCode, get it accepted, and the extension pushes the solution to the repository you picked. Nothing to copy, nothing to commit by hand.
 
-<p> <strong>2.</strong> There's no easy way of accessing your leetcode problems in one place! <br>
-Moreover, pushing code manually to GitHub from Leetcode is very time consuming. So, why not just automate it entirely without spending a SINGLE additional second on it? </p>
+Each problem gets its own folder, with the solution and the problem statement converted to Markdown:
 
-## How does Leetcode Tracker work?
+```
+leetcode-solutions/
+├── 1-TwoSum/
+│   ├── 1-TwoSum.java
+│   └── README.md
+├── 11-ContainerWithMostWater/
+│   ├── 11-ContainerWithMostWater.java
+│   └── README.md
+└── …
+```
 
-<ol>
-  <li>After installation, launch leetcode tracker.</li>
-  <li>Click on "Authenticate" button to automatically link your github account with the extension.</li>
-  <li>Setup an existing repository.</li>
-  <li>Begin Leetcoding! To view your progress, simply click on the extension!</li>
-</ol>
+## Why I built it
 
-## Why did I build Leetcode Tracker?
+Several extensions already synced LeetCode with GitHub, but none of them kept up when LeetCode shipped its new interface. I wanted one that worked, so I wrote it, and I have maintained it since 2023.
 
-<p>
-The coding interview is arguably the most important part of your interview process, given you get the interview first. As someone who's received multiple internship offers from Fortune 100 companies, getting the interview in the first place is not easy!<br>
-And that's what Leetcode Tracker is supposed to do: indirectly improving your coding skills while improving your portfolio to ACE that interview at big tech companies! <br>
-There were many Chrome extensions to automatically synchronize LeetCode code with GitHub, but none of them was up-to-date to work with the new LeetCode interface.
-</p>
+## Features
 
-# How to set up Leetcode Tracker for local development?
+- **Automatic sync** on every accepted submission, with a toast telling you whether the push succeeded.
+- **Bulk sync** of the problems you solved before installing the extension.
+- **Problem statement as README**, generated next to each solution.
+- **Optional subfolder**, to keep solutions inside an existing repository.
+- **Submit only new solutions**, to skip a commit when the code has not changed.
+- **Multiple submissions per problem**, to keep several approaches side by side.
+- **Comments on submissions**, to attach a note to a solution when you submit it.
+- **Solved counter** by difficulty (easy, medium, hard) in the popup.
 
-<ol>
-  <li>Fork this repo and clone to your local machine</li>
-  <li>Create new file environment.js in cloned folder</li>
-  <li>Copy/paste the following code in the new file and patch CLIENT_SECRET and CLIENT_ID keys.</li>
-  <code>
-export const ENV = {
-  URL: "https://github.com/login/oauth/authorize",
-  ACCESS_TOKEN_URL: "https://github.com/login/oauth/access_token",
-  REDIRECT_URL: " https://github.com/",
-  REPOSITORY_URL: "https://api.github.com/repos/",
-  USER_INFO_URL: "https://api.github.com/user",
-  CLIENT_SECRET: "YOUR_CLIENT_SECRET_KEY",
-  CLIENT_ID: "YOUR_CLIENT_ID",
-  SCOPES: ["repo"],
-  HEADER: {
-    Accept: "application/json",
-    "Content-Type": "application/json",
-  },
-};
-</code>
-<li>Go to <a href="chrome://extensions">chrome://extensions</a> </li>
-<li>Enable <a href="https://www.mstoic.com/enable-developer-mode-in-chrome/">Developer mode</a> by toggling the switch on top right corner</li>
-<li>Click 'Load unpacked'</li>
-<li>Select the entire Leetcode Tracker folder</li>
-</ol>
+Supported languages: C, C++, C#, Dart, Elixir, Erlang, Go, Java, JavaScript, Kotlin, MySQL, PHP, PostgreSQL, Python, Racket, Ruby, Rust, Scala, Swift, TypeScript.
+
+## Getting started
+
+1. Install the extension and open it.
+2. Click **Authenticate** to link your GitHub account.
+3. Enter the repository that will receive your solutions (and a subfolder, if you want one).
+4. Solve problems. Open the popup at any time to see your progress.
+
+## How it works
+
+LeetCode is a single-page app, so the extension watches route changes rather than page loads, then reads the problem and the submission result once LeetCode reports it as accepted. Files are created and updated through the GitHub REST API.
+
+Bulk sync runs in the Manifest V3 service worker, where there is no DOM. The HTML-to-Markdown conversion of problem statements is therefore purely string based.
+
+| Path | Role |
+|---|---|
+| `scripts/leetcode.js` | Entry point injected into LeetCode pages |
+| `scripts/services/route-service.js` | Detects SPA navigations |
+| `scripts/services/leetcode-service.js` | Reads problem and submission data |
+| `scripts/services/github-service.js` | Creates and updates files through the GitHub API |
+| `scripts/services/sync-service.js` | Bulk sync of previously solved problems |
+| `scripts/utils/readme-utils.js` | Problem statement to Markdown |
+| `background.js` | Service worker |
+| `popup.html`, `popup.js` | Extension popup and settings |
+
+## Development
+
+The extension has no build step and no runtime dependencies.
+
+1. Fork and clone the repository.
+2. [Create a GitHub OAuth app](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app) with `https://github.com/` as the callback URL.
+3. Create `environment.js` at the root of the project (it is git-ignored) with your app's credentials:
+
+   ```js
+   export const ENV = {
+     URL: "https://github.com/login/oauth/authorize",
+     ACCESS_TOKEN_URL: "https://github.com/login/oauth/access_token",
+     REDIRECT_URL: "https://github.com/",
+     REPOSITORY_URL: "https://api.github.com/repos/",
+     USER_INFO_URL: "https://api.github.com/user",
+     CLIENT_SECRET: "YOUR_CLIENT_SECRET_KEY",
+     CLIENT_ID: "YOUR_CLIENT_ID",
+     SCOPES: ["repo"],
+     HEADER: {
+       Accept: "application/json",
+       "Content-Type": "application/json",
+     },
+   };
+   ```
+
+4. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked** and select the project folder.
+
+Run the tests with Node 20 or later:
+
+```sh
+npm test
+```
+
+## Contributing
+
+Bug reports and pull requests are welcome. For a bug, the LeetCode problem URL and the language you submitted in are usually enough to reproduce it. For a change in behavior, open an issue first so we can agree on the approach.
+
+Thanks to everyone who has reported issues and sent patches: [contributors](https://github.com/JeffreyGbeho/leetcode-tracker/graphs/contributors).
+
+## License
+
+[MIT](LICENSE)
