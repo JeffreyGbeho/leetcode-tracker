@@ -4,7 +4,6 @@ A Chrome extension that commits your accepted LeetCode solutions to a GitHub rep
 
 [![CI](https://github.com/JeffreyGbeho/leetcode-tracker/actions/workflows/ci.yml/badge.svg)](https://github.com/JeffreyGbeho/leetcode-tracker/actions/workflows/ci.yml)
 [![Chrome Web Store version](https://img.shields.io/chrome-web-store/v/mojbjmadgddjbhokmpgnceiplpdkaodj)](https://chromewebstore.google.com/detail/leetcode-tracker/mojbjmadgddjbhokmpgnceiplpdkaodj)
-[![Chrome Web Store users](https://img.shields.io/chrome-web-store/users/mojbjmadgddjbhokmpgnceiplpdkaodj)](https://chromewebstore.google.com/detail/leetcode-tracker/mojbjmadgddjbhokmpgnceiplpdkaodj)
 [![Chrome Web Store rating](https://img.shields.io/chrome-web-store/rating/mojbjmadgddjbhokmpgnceiplpdkaodj)](https://chromewebstore.google.com/detail/leetcode-tracker/mojbjmadgddjbhokmpgnceiplpdkaodj)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
