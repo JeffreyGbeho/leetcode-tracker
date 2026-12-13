@@ -64,6 +64,7 @@ Bulk sync runs in the Manifest V3 service worker, where there is no DOM. The HTM
 | `scripts/services/github-service.js` | Creates and updates files through the GitHub API |
 | `scripts/services/sync-service.js` | Bulk sync of previously solved problems |
 | `scripts/utils/readme-utils.js` | Problem statement to Markdown |
+| `scripts/utils/pattern-utils.js` | LeetCode topic tags to DSA patterns |
 | `background.js` | Service worker |
 | `popup.html`, `popup.js` | Extension popup and settings |
 

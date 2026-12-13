@@ -397,3 +397,240 @@ input:checked + .slider:before {
 .slider.round:before {
   border-radius: 50%;
 }
+
+/* DSA Hub: folder mode, pattern mastery and review queue */
+.hub-card {
+  margin-top: 16px;
+  background-color: var(--gray);
+  border-radius: 10px;
+  padding: 12px;
+  text-align: left;
+}
+
+.hub-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.hub-card-header h3.subtitle {
+  margin: 0;
+}
+
+.hub-hint {
+  font-family: 'Poppins-Regular';
+  font-size: 10px;
+  color: var(--title);
+}
+
+.hub-badge {
+  background-color: var(--contrast-primary);
+  color: var(--black);
+  font-family: 'Poppins-Medium';
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.hub-select {
+  width: 100%;
+  margin-top: 10px;
+  padding: 7px 9px;
+  border: 1px solid #e3e3e3;
+  border-radius: 8px;
+  background-color: var(--background);
+  color: var(--black);
+  font-family: 'Poppins-Regular';
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.hub-select:focus {
+  outline: none;
+  border-color: var(--primary);
+}
+
+.hub-select:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.hub-caption,
+.hub-meta,
+.hub-empty {
+  font-family: 'Poppins-Regular';
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--title);
+}
+
+.hub-caption {
+  margin: 6px 0 0;
+  text-align: left;
+}
+
+.hub-meta {
+  margin-top: 8px;
+}
+
+.hub-empty {
+  margin-top: 10px;
+}
+
+.pattern-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 10px;
+}
+
+.pattern-row-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.pattern-name {
+  font-family: 'Poppins-Medium';
+  font-size: 12px;
+  color: var(--black);
+}
+
+.pattern-count {
+  font-family: 'Poppins-SemiBold';
+  font-size: 11px;
+  color: var(--title);
+}
+
+.pattern-track {
+  height: 6px;
+  border-radius: 999px;
+  background-color: #e7e7e7;
+  overflow: hidden;
+}
+
+.pattern-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--primary), #ffc266);
+  transition: width 0.4s ease;
+}
+
+.review-add-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.review-add-row .hub-select {
+  flex: 1;
+  min-width: 0;
+  margin-top: 0;
+}
+
+.review-add-row button.primary-button {
+  padding: 6px 12px;
+  white-space: nowrap;
+}
+
+.review-add-row button.primary-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.review-add-row button.primary-button:disabled:hover {
+  background-color: transparent;
+  color: var(--primary);
+}
+
+.review-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.review-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid #ececec;
+  border-radius: 8px;
+  background-color: var(--background);
+}
+
+.review-item-main {
+  min-width: 0;
+}
+
+a.review-item-title,
+.review-item-title {
+  display: block;
+  font-family: 'Poppins-Medium';
+  font-size: 12px;
+  color: var(--black);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+a.review-item-title:hover {
+  color: var(--primary);
+}
+
+.review-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 3px;
+  font-family: 'Poppins-Regular';
+  font-size: 10px;
+  color: var(--title);
+}
+
+.review-item-due.is-due {
+  font-family: 'Poppins-Medium';
+  color: var(--error);
+}
+
+.review-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 4px;
+}
+
+.review-action {
+  padding: 3px 7px;
+  border: 1px solid #dedede;
+  border-radius: 6px;
+  background-color: var(--background);
+  color: var(--title);
+  font-family: 'Poppins-Medium';
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.review-action.reviewed {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.review-action.reviewed:hover {
+  background-color: var(--primary);
+  color: var(--contrast-primary);
+}
+
+.review-action.remove:hover {
+  border-color: var(--error);
+  color: var(--error);
+}

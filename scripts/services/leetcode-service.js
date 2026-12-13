@@ -374,6 +374,12 @@ export default class LeetCodeService {
           continue;
         }
 
+        // Keep only the display names: the README maps them to DSA patterns,
+        // and the tag ids/slugs are internal details we never write out.
+        const topicTags = Array.isArray(details.topicTags)
+          ? details.topicTags.map((tag) => tag.name).filter(Boolean)
+          : [];
+
         result[lang] = {
           questionId: details.question.questionId,
           questionFrontendId: details.question.questionFrontendId,
@@ -384,6 +390,7 @@ export default class LeetCodeService {
           difficulty: details.question.difficulty,
           // Null for premium problems when the user has no active subscription.
           content: details.question.content,
+          topicTags: topicTags,
           status_display: "Accepted",
           code: details.code,
           timestamp: details.timestamp,

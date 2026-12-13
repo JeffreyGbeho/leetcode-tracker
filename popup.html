@@ -122,6 +122,67 @@
           </div>
         </div>
 
+        <div class="hub-card" id="folder-mode-section">
+          <div class="hub-card-header">
+            <h3 class="subtitle">Folder Mode</h3>
+            <span class="hub-hint">New solutions</span>
+          </div>
+          <select
+            id="folder-mode-select"
+            class="hub-select"
+            aria-label="Folder mode"
+          >
+            <option value="pattern">By Pattern</option>
+            <option value="topic">By Topic</option>
+            <option value="flat" selected>Flat</option>
+          </select>
+          <p class="hub-caption">
+            Organize new solutions by DSA pattern, LeetCode topic, or keep them
+            in a flat folder.
+          </p>
+        </div>
+
+        <div class="hub-card" id="pattern-mastery-section">
+          <div class="hub-card-header">
+            <h3 class="subtitle">Pattern Mastery</h3>
+            <span class="hub-badge" id="pattern-mastery-count">0 solved</span>
+          </div>
+          <div id="pattern-mastery-list" class="pattern-list"></div>
+          <div id="pattern-mastery-empty" class="hub-empty">
+            Sync your repository to see which DSA patterns you have covered.
+          </div>
+          <div id="pattern-mastery-meta" class="hub-meta"></div>
+        </div>
+
+        <div class="hub-card" id="review-section">
+          <div class="hub-card-header">
+            <h3 class="subtitle">Needs Review</h3>
+            <span class="hub-badge" id="review-badge">0 queued</span>
+          </div>
+          <div class="review-add-row">
+            <select
+              id="review-problem-select"
+              class="hub-select"
+              aria-label="Solved problem to add to the review queue"
+              disabled
+            >
+              <option value="">Loading solved problems…</option>
+            </select>
+            <button
+              type="button"
+              class="primary-button"
+              id="review-add-button"
+              disabled
+            >
+              Add
+            </button>
+          </div>
+          <ul id="review-list" class="review-list"></ul>
+          <div id="review-empty" class="hub-empty">
+            Nothing queued. Add a solved problem to revisit it later.
+          </div>
+        </div>
+
         <div class="user-infos">
           <h3 class="subtitle">Settings</h3>
 
@@ -269,6 +330,6 @@
       </a>
     </div>
 
-    <script src="popup.js"></script>
+    <script type="module" src="popup.js"></script>
   </body>
 </html>

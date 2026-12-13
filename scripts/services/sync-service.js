@@ -30,6 +30,10 @@ export default class SyncService {
     this.maxRetries = 3;
     this.retryCount = 0;
 
+    // Problems successfully processed in this run, used to refresh the root
+    // DSA Hub README once at the end rather than after every single problem.
+    this.dsaHubEntries = [];
+
     // GitHub operations queue to prevent concurrent conflicts
     this.githubQueue = [];
     this.githubProcessing = false;
@@ -73,6 +77,7 @@ export default class SyncService {
     this.activePromises = new Map();
     this.failedProblems = [];
     this.retryCount = 0;
+    this.dsaHubEntries = [];
     this.githubQueue = [];
     this.githubProcessing = false;
 
@@ -84,6 +89,7 @@ export default class SyncService {
       await this.processProblemsQueue(solvedProblems, maxParallel);
 
       await this.waitForGithubQueueCompletion();
+      await this.updateDsaHubIndex();
 
       const allProcessed = this.stats.processed === this.stats.total;
       const successMessage = `Synchronization completed. Total: ${this.stats.total}, New files: ${this.stats.synced}, Already existed: ${this.stats.skipped}, Failed: ${this.stats.failed}, Processed: ${this.stats.processed}`;
@@ -400,6 +406,10 @@ export default class SyncService {
         );
         problemObj.language = LanguageUtils.getLanguageInfo(submission.lang);
         problemObj.code = submission.code;
+        problemObj.topicTags = Array.isArray(submission.topicTags)
+          ? submission.topicTags
+          : [];
+        problemObj.title = submission.problemTitle || submission.title || "";
 
         // Every language of a problem lands in the same folder, so they all
         // share a single README built once from the problem statement.
@@ -449,6 +459,10 @@ export default class SyncService {
         }
       }
 
+      if (lastProblemObj) {
+        this.dsaHubEntries.push(lastProblemObj);
+      }
+
       // Update statistics based on processing results
       if (newFilesCreated > 0) {
         this.stats.synced++;
@@ -470,6 +484,33 @@ export default class SyncService {
       this.stats.processed++;
 
       throw error;
+    }
+  }
+
+  /**
+   * Refresh the repository-root DSA Hub README with the problems processed in
+   * this synchronization run.
+   *
+   * The update happens once per run (not once per problem) to keep GitHub API
+   * usage low. Index failures are non-fatal: the solutions themselves are
+   * already uploaded.
+   *
+   * @returns {Promise<void>}
+   */
+  async updateDsaHubIndex() {
+    if (this.dsaHubEntries.length === 0) {
+      return;
+    }
+
+    try {
+      await this.processGithubOperation(async () => {
+        const githubService = new GithubService();
+        await githubService.init();
+
+        return githubService.updateDsaHubIndex(this.dsaHubEntries);
+      });
+    } catch (error) {
+      console.error("Failed to update the DSA Hub README:", error);
     }
   }
 
