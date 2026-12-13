@@ -67,6 +67,12 @@ async function getUserInfo(accessToken) {
   } catch (_) {
     // Ignore history cleanup errors
   }
+
+  try {
+    await chrome.runtime.sendMessage({ type: "authCompleted" });
+  } catch (_) {
+    // Ignore notification errors
+  }
 }
 
 /**
