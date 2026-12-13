@@ -532,6 +532,154 @@ test("LeetCodeService retains topicTags in getSubmissionsByLanguage and fetches 
   ]);
 });
 
+test("live submission and bulk sync produce identical folder names for problem 167, and preserve legacy folders", async () => {
+  createMockChromeStorage();
+  global.window = {
+    location: {
+      href: "https://leetcode.com/problems/two-sum-ii-input-array-is-sorted/",
+    },
+  };
+
+  try {
+    global.fetch = async (url, options = {}) => {
+      if (url === "https://leetcode.com/graphql") {
+        return jsonResponse(200, {
+          data: {
+            question: {
+              questionId: "167",
+              questionFrontendId: "167",
+              title: "Two Sum II - Input Array Is Sorted",
+              titleSlug: "two-sum-ii-input-array-is-sorted",
+              difficulty: "Medium",
+              topicTags: [{ name: "Array", slug: "array" }],
+            },
+          },
+        });
+      }
+      return jsonResponse(404, { message: "Not Found" });
+    };
+
+    const liveProblem = new Problem();
+    liveProblem.slug = "167-TwoSumII-InputArrayIsSorted";
+    liveProblem.legacySlug = "167-TwoSumII-InputArrayIsSorted";
+    await liveProblem.ensureMetadata();
+    assert.equal(liveProblem.slug, "167-TwoSumIiInputArrayIsSorted");
+
+    // Now test legacy folder preservation when 167-TwoSumII-InputArrayIsSorted already exists on GitHub
+    const repoFiles = new Map([
+      [
+        "167-TwoSumII-InputArrayIsSorted/167-TwoSumII-InputArrayIsSorted.js",
+        { content: utf8ToBase64("// old"), sha: "legacy-file-sha" },
+      ],
+    ]);
+
+    global.fetch = async (url, options = {}) => {
+      const method = options.method || "GET";
+      const path = url.replace(
+        "https://api.github.com/repos/testuser/leetcode-solutions/contents/",
+        ""
+      );
+      if (method === "GET") {
+        if (path === "167-TwoSumII-InputArrayIsSorted") {
+          return jsonResponse(200, [{ name: "167-TwoSumII-InputArrayIsSorted.js" }]);
+        }
+        return repoFiles.has(path)
+          ? jsonResponse(200, repoFiles.get(path))
+          : jsonResponse(404, { message: "Not Found" });
+      }
+      if (method === "PUT") {
+        const body = JSON.parse(options.body);
+        const isNew = !repoFiles.has(path);
+        repoFiles.set(path, { content: body.content, sha: "new-sha" });
+        return jsonResponse(isNew ? 201 : 200, {});
+      }
+    };
+
+    liveProblem.code = "var twoSum = function() { return [1,2]; };";
+    liveProblem.language = { langName: "javascript", extension: ".js" };
+    const githubService = new GithubService();
+    const res = await githubService.submitToGitHub(liveProblem);
+    assert.equal(res.solutionSynced, true);
+    assert.equal(res.indexUpdated, true);
+    // Must reuse legacy folder without creating a duplicate canonical folder
+    assert.ok(
+      !repoFiles.has("167-TwoSumIiInputArrayIsSorted/167-TwoSumIiInputArrayIsSorted.js")
+    );
+    const readmeText = base64ToUtf8(repoFiles.get("README.md").content);
+    assert.ok(readmeText.includes("./167-TwoSumII-InputArrayIsSorted/"));
+  } finally {
+    delete global.window;
+  }
+});
+
+test("metadata timeout and failure fallback allow sync under Uncategorized and support concurrent ensureMetadata + retry", async () => {
+  createMockChromeStorage();
+  global.window = {
+    location: { href: "https://leetcode.com/problems/two-sum/" },
+  };
+
+  try {
+    // 1. Timeout aborts cleanly and returns null
+    let fetchCalls = 0;
+    global.fetch = (_url, options = {}) => {
+      fetchCalls++;
+      return new Promise((_resolve, reject) => {
+        options.signal?.addEventListener("abort", () => {
+          reject(new Error("Aborted"));
+        });
+      });
+    };
+
+    const lc = new LeetCodeService();
+    const timedOut = await lc.fetchQuestionMetadata("two-sum", { timeoutMs: 20 });
+    assert.equal(timedOut, null);
+
+    // 2. Concurrent ensureMetadata calls share one in-flight request and clear state on failure
+    fetchCalls = 0;
+    let shouldFail = true;
+    global.fetch = async () => {
+      fetchCalls++;
+      if (shouldFail) {
+        return jsonResponse(500, { message: "Server Error" });
+      }
+      return jsonResponse(200, {
+        data: {
+          question: {
+            questionId: "1",
+            questionFrontendId: "1",
+            title: "Two Sum",
+            titleSlug: "two-sum",
+            difficulty: "Easy",
+            topicTags: [{ name: "Array", slug: "array" }],
+          },
+        },
+      });
+    };
+
+    const problem = new Problem();
+    problem.slug = "1-Two-Sum";
+    problem.difficulty = "easy";
+    await Promise.all([problem.ensureMetadata(), problem.ensureMetadata()]);
+    assert.equal(fetchCalls, 1);
+    assert.equal(problem.metadataLoaded, false);
+    assert.equal(problem.questionFrontendId, "1");
+    assert.deepEqual(problem.topicTags, []);
+
+    // Retry now succeeds and caches metadataLoaded = true
+    shouldFail = false;
+    await problem.ensureMetadata();
+    assert.equal(fetchCalls, 2);
+    assert.equal(problem.metadataLoaded, true);
+    assert.deepEqual(problem.topicTags, [{ name: "Array", slug: "array" }]);
+
+    // Subsequent call does not re-fetch
+    await problem.ensureMetadata();
+    assert.equal(fetchCalls, 2);
+  } finally {
+    delete global.window;
+  }
+});
+
 test("pending-entry persistence preserves concurrent updates on both failure and selective clear on success", async () => {
   const store = createMockChromeStorage();
   const repoFiles = new Map();
@@ -924,6 +1072,122 @@ test("stale pending entries are cleared on superseded path, topic tags, and id:1
     store.leetcode_tracker_pending_index_entries[0].relativePath,
     "./1-NewestPath/"
   );
+});
+
+test("bulk sync adopts existing legacy problem folder without creating canonical duplicate", async () => {
+  createMockChromeStorage();
+  const repoFiles = new Map([
+    [
+      "167-TwoSumII-InputArrayIsSorted/167-TwoSumII-InputArrayIsSorted.js",
+      { content: utf8ToBase64("// existing js"), sha: "legacy-js-sha" },
+    ],
+  ]);
+  let putCalls = 0;
+  let solutionPutCalls = 0;
+
+  global.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    const path = url.replace(
+      "https://api.github.com/repos/testuser/leetcode-solutions/contents/",
+      ""
+    );
+    if (method === "GET") {
+      if (path === "167-TwoSumII-InputArrayIsSorted") {
+        return jsonResponse(200, [{ name: "167-TwoSumII-InputArrayIsSorted.js" }]);
+      }
+      return repoFiles.has(path)
+        ? jsonResponse(200, repoFiles.get(path))
+        : jsonResponse(404, { message: "Not Found" });
+    }
+    if (method === "PUT") {
+      putCalls++;
+      if (path !== "README.md") {
+        solutionPutCalls++;
+      }
+      const body = JSON.parse(options.body);
+      const isNew = !repoFiles.has(path);
+      repoFiles.set(path, { content: body.content, sha: `sha-${putCalls}` });
+      return jsonResponse(isNew ? 201 : 200, {});
+    }
+  };
+
+  const makeSyncService = () => {
+    const svc = new SyncService();
+    svc.sleep = async () => {};
+    svc.leetcodeService.getSolvedProblems = async () => [
+      {
+        stat: {
+          question__title_slug: "two-sum-ii-input-array-is-sorted",
+          question__title: "Two Sum II - Input Array Is Sorted",
+        },
+        difficulty: { level: 2 },
+      },
+    ];
+    svc.leetcodeService.getSubmissionsByLanguage = async () => ({
+      javascript: {
+        questionId: "167",
+        questionFrontendId: "167",
+        title: "TwoSumIiInputArrayIsSorted",
+        problemTitle: "Two Sum II - Input Array Is Sorted",
+        titleSlug: "two-sum-ii-input-array-is-sorted",
+        difficulty: "Medium",
+        topicTags: [{ tagId: "1", slug: "array", name: "Array" }],
+        content: "<p>Sorted array</p>",
+        code: "var twoSum = function() {};",
+        lang: "javascript",
+      },
+      python3: {
+        questionId: "167",
+        questionFrontendId: "167",
+        title: "TwoSumIiInputArrayIsSorted",
+        problemTitle: "Two Sum II - Input Array Is Sorted",
+        titleSlug: "two-sum-ii-input-array-is-sorted",
+        difficulty: "Medium",
+        topicTags: [{ tagId: "1", slug: "array", name: "Array" }],
+        content: "<p>Sorted array</p>",
+        code: "class Solution: pass",
+        lang: "python3",
+      },
+    });
+    return svc;
+  };
+
+  const firstRun = await makeSyncService().startSync();
+  assert.equal(firstRun.success, true);
+  assert.ok(
+    repoFiles.has("167-TwoSumII-InputArrayIsSorted/167-TwoSumII-InputArrayIsSorted.py")
+  );
+  assert.ok(
+    repoFiles.has("167-TwoSumII-InputArrayIsSorted/README.md")
+  );
+  assert.ok(
+    !repoFiles.has("167-TwoSumIiInputArrayIsSorted/167-TwoSumIiInputArrayIsSorted.js")
+  );
+  assert.ok(
+    !repoFiles.has("167-TwoSumIiInputArrayIsSorted/167-TwoSumIiInputArrayIsSorted.py")
+  );
+
+  const readmeText = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.ok(readmeText.includes("./167-TwoSumII-InputArrayIsSorted/"));
+  assert.ok(!readmeText.includes("./167-TwoSumIiInputArrayIsSorted/"));
+
+  // Second run must not create duplicate solution files/folders or duplicate README entries
+  const solutionPutsBeforeSecond = solutionPutCalls;
+  const secondRun = await makeSyncService().startSync();
+  assert.equal(secondRun.success, true);
+  assert.equal(solutionPutCalls, solutionPutsBeforeSecond);
+  const readmeAfterSecond = base64ToUtf8(repoFiles.get("README.md").content);
+  assert.equal(
+    readmeAfterSecond.match(/167\. Two Sum II - Input Array Is Sorted/g).length,
+    1
+  );
+  // Empty recovery pass with no new events makes 0 PUT calls
+  const putsBeforeEmptyRecovery = putCalls;
+  const recoverySvc = new GithubService();
+  await recoverySvc.init();
+  const recoveryRes = await recoverySvc.updateRootReadmeIndex([]);
+  assert.equal(recoveryRes.skipped, true);
+  assert.equal(putCalls, putsBeforeEmptyRecovery);
 });
 
 test("Problem.ensureMetadata does not clear newer navigation promise and parses query/fragment URLs consistently", async () => {
