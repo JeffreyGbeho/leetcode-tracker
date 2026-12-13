@@ -33,6 +33,7 @@ export default class SyncService {
     // GitHub operations queue to prevent concurrent conflicts
     this.githubQueue = [];
     this.githubProcessing = false;
+    this.syncedIndexEntries = new Map();
   }
 
   /**
@@ -75,6 +76,7 @@ export default class SyncService {
     this.retryCount = 0;
     this.githubQueue = [];
     this.githubProcessing = false;
+    this.syncedIndexEntries = new Map();
 
     try {
       const solvedProblems = await this.leetcodeService.getSolvedProblems();
@@ -85,8 +87,24 @@ export default class SyncService {
 
       await this.waitForGithubQueueCompletion();
 
-      const allProcessed = this.stats.processed === this.stats.total;
-      const successMessage = `Synchronization completed. Total: ${this.stats.total}, New files: ${this.stats.synced}, Already existed: ${this.stats.skipped}, Failed: ${this.stats.failed}, Processed: ${this.stats.processed}`;
+      let indexUpdateError = null;
+      try {
+        await this.processGithubOperation(async () => {
+          const githubService = new GithubService();
+          await githubService.init();
+          await githubService.updateRootReadmeIndex(
+            Array.from(this.syncedIndexEntries.values())
+          );
+        });
+      } catch (indexError) {
+        indexUpdateError = indexError.message;
+      }
+
+      const allProcessed = this.stats.processed === this.stats.total && !indexUpdateError;
+      const baseMessage = `Synchronization completed. Total: ${this.stats.total}, New files: ${this.stats.synced}, Already existed: ${this.stats.skipped}, Failed: ${this.stats.failed}, Processed: ${this.stats.processed}`;
+      const successMessage = indexUpdateError
+        ? `${baseMessage} (Topic index update failed: ${indexUpdateError})`
+        : baseMessage;
 
       try {
         await chrome.storage.local.set({
@@ -385,6 +403,7 @@ export default class SyncService {
       let totalFilesForProblem = 0;
       let readme = "";
       let lastProblemObj = null;
+      let anySolutionConfirmed = false;
 
       for (const lang in submissionsByLanguage) {
         const submission = submissionsByLanguage[lang];
@@ -435,6 +454,7 @@ export default class SyncService {
           return false;
         });
 
+        anySolutionConfirmed = true;
         if (fileCreated) {
           newFilesCreated++;
         }
@@ -454,6 +474,22 @@ export default class SyncService {
         if (readmeCreated) {
           newFilesCreated++;
         }
+      }
+
+      if (anySolutionConfirmed && lastProblemObj) {
+        const key =
+          lastProblemObj.titleSlug ||
+          `id:${lastProblemObj.questionFrontendId || lastProblemObj.slug}`;
+        const sourceEvent = await GithubService.allocateSourceEventMeta();
+        this.syncedIndexEntries.set(key, {
+          ...sourceEvent,
+          titleSlug: lastProblemObj.titleSlug,
+          questionFrontendId: lastProblemObj.questionFrontendId,
+          problemTitle: lastProblemObj.problemTitle,
+          difficulty: lastProblemObj.difficulty,
+          topicTags: lastProblemObj.topicTags,
+          folderName: lastProblemObj.slug,
+        });
       }
 
       // Update statistics based on processing results
