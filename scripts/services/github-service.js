@@ -696,8 +696,15 @@ export default class GithubService {
       problem.problemTitle ||
       problem.title ||
       slug.replace(/^\d+[-_. ]*/, "");
-    const title = String(rawTitle)
-      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    const rawTitleText = String(rawTitle);
+    // Titles such as "3Sum" are already human-readable. Only filename-style
+    // values such as "TwoSum" or "KthLargestElementInAnArray" need camelCase
+    // splitting, which is what the lowercase-to-uppercase boundary detects.
+    const looksLikeSlug = /[a-z][A-Z]/.test(rawTitleText);
+    const title = (looksLikeSlug
+      ? rawTitleText.replace(/([a-z])([A-Z])/g, "$1 $2")
+      : rawTitleText
+    )
       .replace(/[-_]+/g, " ")
       .replace(/\s+/g, " ")
       .trim();

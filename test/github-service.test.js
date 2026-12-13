@@ -155,9 +155,32 @@ test("DSA Hub groups problems by pattern and orders each group by difficulty", (
       )
   );
 
+  // Digit-leading titles must stay intact instead of becoming "3 Sum".
+  assert.match(
+    section,
+    /\| \[15\. 3Sum\]\(\.\/Two-Pointers\/15-3Sum\/\) \| Medium \|/
+  );
+  assert.doesNotMatch(section, /3 Sum/);
+
   assert.match(
     section,
     /\| \[1\. Two Sum\]\(\.\/Arrays\/1-TwoSum\/\) \| Easy \|/
+  );
+});
+
+test("normalizeIndexEntry only splits camelCase for slug-style titles", () => {
+  assert.equal(
+    GithubService.normalizeIndexEntry({ slug: "15-3Sum" }).title,
+    "3Sum"
+  );
+  assert.equal(
+    GithubService.normalizeIndexEntry({ slug: "1-TwoSum" }).title,
+    "Two Sum"
+  );
+  assert.equal(
+    GithubService.normalizeIndexEntry({ slug: "215-KthLargestElementInAnArray" })
+      .title,
+    "Kth Largest Element In An Array"
   );
 });
 

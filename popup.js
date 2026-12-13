@@ -580,7 +580,7 @@ class PopupManager {
         : entry.path;
       const folderName = relativePath
         .split("/")
-        .find((segment) => /^\d+-[A-Z]/.test(segment));
+        .find((segment) => /^\d+-/.test(segment));
 
       if (!folderName) {
         return;
