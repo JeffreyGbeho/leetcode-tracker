@@ -1,12 +1,7 @@
 name: Release
 
-# On every push to `main`, release-please opens or updates the release pull
-# request (version bump in manifest.json and CHANGELOG.md). Merging that pull
-# request creates the tag and the GitHub release, and the `publish` job then
-# builds the package and submits it to the Chrome Web Store.
-#
-# Run it by hand to check the store credentials, or to publish again a release
-# whose publish job failed.
+# Keeps the release pull request up to date and, once it is merged, publishes
+# the tagged version to the Chrome Web Store. See CONTRIBUTING.md, "Releasing".
 
 on:
   push:
@@ -25,7 +20,7 @@ on:
 
 permissions: {}
 
-# One release at a time, and never cancel one that has started.
+# Never cancel a release that has started.
 concurrency:
   group: release
   cancel-in-progress: false

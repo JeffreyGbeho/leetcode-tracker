@@ -1,13 +1,6 @@
-// Builds the extension package that is uploaded to the Chrome Web Store.
+// Builds and verifies the package uploaded to the Chrome Web Store.
 //
 //   node .github/scripts/build-extension.mjs --out dist/extension.zip [--expect-version 1.2.3]
-//
-// 1. Exports the committed files (`git archive`), without the paths marked
-//    `export-ignore` in .gitattributes.
-// 2. Writes environment.js, which is git-ignored, from OAUTH_CLIENT_ID and
-//    OAUTH_CLIENT_SECRET.
-// 3. Verifies that every file the extension refers to is in the package.
-// 4. Zips the result.
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
@@ -21,7 +14,7 @@ import {
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
-/** Content of environment.js for a published build. */
+/** Returns the source of environment.js, which is git-ignored and so absent from the archive. */
 export function renderEnvironment({ clientId, clientSecret }) {
   const env = {
     URL: "https://github.com/login/oauth/authorize",
@@ -56,7 +49,7 @@ function listFiles(dir, base = dir) {
 const isLocalReference = (ref) =>
   Boolean(ref) && !/^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(ref);
 
-/** Relative module specifiers of static and dynamic imports in a JS source. */
+/** Returns the relative specifiers of the static and dynamic imports in `source`. */
 export function relativeImports(source) {
   const found = new Set();
   const patterns = [
@@ -73,8 +66,8 @@ export function relativeImports(source) {
 }
 
 /**
- * Check that a build directory is a loadable extension.
- * @param {string} dir - Directory holding the unpacked extension
+ * Checks that every file the unpacked extension in `dir` refers to is present.
+ * @param {string} dir
  * @param {{expectVersion?: string}} [options]
  * @returns {{version: string, errors: string[]}}
  */

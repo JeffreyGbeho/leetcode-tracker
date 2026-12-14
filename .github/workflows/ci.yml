@@ -8,7 +8,6 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels the run of the previous one.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
@@ -28,8 +27,8 @@ jobs:
         run: node -e "JSON.parse(require('fs').readFileSync('manifest.json', 'utf8'))"
       - name: Run tests
         run: npm test
-      # Same build as a release, with placeholder credentials: catches a file
-      # missing from the package before it reaches `main`.
+      # The release build, with placeholder credentials: catches a broken
+      # package before it reaches `main`.
       - name: Build package
         if: matrix.node == 22
         env:

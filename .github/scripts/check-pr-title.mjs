@@ -1,6 +1,5 @@
-// Checks that a pull request title (and, as a warning, its commits) follows
-// Conventional Commits, because release-please reads those messages on `main`
-// to decide the next version. No dependencies: runs on the runner's Node.
+// Checks that a pull request title follows Conventional Commits.
+// release-please computes the next version from these messages.
 import { appendFileSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -21,8 +20,8 @@ export const TYPES = [
 const HEADER = /^([A-Za-z]+)(\(([^()]*)\))?(!)?:( ?)(.*)$/;
 
 /**
- * Parse a Conventional Commits header.
- * @param {string} header - PR title or first line of a commit message
+ * Parses a pull request title or the first line of a commit message.
+ * @param {string} header
  * @returns {{ok: true, type: string, scope: string, breaking: boolean, subject: string} | {ok: false, reason: string}}
  */
 export function parseHeader(header) {
@@ -62,10 +61,7 @@ export function parseHeader(header) {
   };
 }
 
-/**
- * Version bump a header causes once it is on `main`.
- * @returns {"major"|"minor"|"patch"|"none"}
- */
+/** @returns {"major"|"minor"|"patch"|"none"} The version bump a parsed header causes. */
 export function bumpFor(parsed) {
   if (!parsed.ok) return "none";
   if (parsed.breaking) return "major";
@@ -74,14 +70,14 @@ export function bumpFor(parsed) {
   return "none";
 }
 
-/** Merge commits are skipped: release-please ignores them too. */
+/** Merge commits are not written by the author, so they are not checked. */
 export function isMergeSubject(subject) {
   return /^Merge (pull request|branch|remote-tracking branch|tag) /.test(subject);
 }
 
 /**
- * @param {string} title - Pull request title
- * @param {string[]} commitSubjects - First line of each commit of the PR
+ * @param {string} title
+ * @param {string[]} commitSubjects - First line of each commit of the pull request
  */
 export function check(title, commitSubjects = []) {
   const parsed = parseHeader(title);

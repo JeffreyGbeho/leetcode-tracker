@@ -1,6 +1,5 @@
-# Paths left out of the published extension package (see
-# .github/scripts/build-extension.mjs, which uses `git archive`).
-# Anything not listed here ships in the extension.
+# Paths left out of the published extension (`git archive`, used by
+# .github/scripts/build-extension.mjs). Everything else ships.
 .gitattributes                 export-ignore
 .gitignore                     export-ignore
 .github                        export-ignore

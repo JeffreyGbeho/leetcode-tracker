@@ -1,15 +1,9 @@
 // Uploads a package to the Chrome Web Store (API v2) and submits it for review.
 //
-//   node .github/scripts/publish-chrome-web-store.mjs --check
 //   node .github/scripts/publish-chrome-web-store.mjs --zip dist/extension.zip --expect-version 1.2.3
+//   node .github/scripts/publish-chrome-web-store.mjs --check   # read-only credentials test
 //
-// Environment:
-//   CWS_SERVICE_ACCOUNT_JSON  JSON key of the Google Cloud service account
-//   CWS_PUBLISHER_ID          Publisher ID (Developer Dashboard > Publisher > Settings)
-//   CWS_EXTENSION_ID          32-character extension ID
-//
-// `--check` only reads the item status: it proves the credentials work and
-// changes nothing in the store.
+// Credentials come from the CWS_* environment variables listed in CONTRIBUTING.md.
 import { createSign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -20,7 +14,7 @@ const DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token";
 
 const base64url = (input) => Buffer.from(input).toString("base64url");
 
-/** Signed JWT a service account exchanges for an access token. */
+/** Returns the signed JWT a service account exchanges for an access token. */
 export function buildServiceAccountJwt(key, nowSeconds = Math.floor(Date.now() / 1000)) {
   const header = base64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   const claims = base64url(
@@ -52,14 +46,18 @@ export function parseServiceAccount(json) {
   return key;
 }
 
-/** What to do after an upload response or an upload status poll. */
+/**
+ * Maps an upload state to the next step. Google's reference spells the
+ * pending state both `IN_PROGRESS` and `UPLOAD_IN_PROGRESS`.
+ * @returns {"done"|"wait"|"failed"}
+ */
 export function uploadOutcome(state) {
   if (state === "SUCCEEDED") return "done";
   if (state === "IN_PROGRESS" || state === "UPLOAD_IN_PROGRESS") return "wait";
   return "failed";
 }
 
-/** States the store can return for a submission that will not go live. */
+/** True for the states of a submission that will not go live. */
 export function isRejectedState(state) {
   return state === "REJECTED" || state === "CANCELLED";
 }
@@ -101,16 +99,8 @@ export async function getAccessToken(key, fetchImpl = fetch) {
 }
 
 /**
- * @param {object} options
- * @param {string} options.token - Google access token
- * @param {string} options.publisherId
- * @param {string} options.extensionId
- * @param {Uint8Array} [options.zip] - Package bytes; omit with `checkOnly`
- * @param {string} [options.expectVersion]
- * @param {boolean} [options.checkOnly]
- * @param {typeof fetch} [options.fetchImpl]
- * @param {(ms: number) => Promise<void>} [options.sleep]
- * @param {(line: string) => void} [options.log]
+ * Uploads `zip` and submits it for review. With `checkOnly`, only reads the
+ * item status. `fetchImpl`, `sleep` and `log` are replaced in tests.
  */
 export async function publish({
   token,

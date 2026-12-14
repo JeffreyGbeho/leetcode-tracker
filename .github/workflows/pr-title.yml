@@ -1,8 +1,7 @@
 name: PR title
 
-# The pull request title becomes the commit message on `main` when the pull
-# request is squash-merged, and release-please reads that message to compute
-# the next version. This check keeps it parseable.
+# A squash merge puts the pull request title on `main`, where release-please
+# reads it to compute the next version.
 
 on:
   pull_request:
@@ -19,13 +18,13 @@ concurrency:
 jobs:
   check:
     name: Conventional title
-    # An edit of the description alone does not need a new run.
+    # Skip edits that leave the title unchanged.
     if: github.event.action != 'edited' || github.event.changes.title != null
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      # The checker comes from the base branch, so a pull request cannot
-      # change the rule it is checked against.
+      # Run the checker of the base branch, so a pull request cannot change
+      # the rule it is checked against.
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.base.sha }}
