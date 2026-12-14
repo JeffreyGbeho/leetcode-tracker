@@ -5,7 +5,9 @@ import {
   bumpFor,
   check,
   isMergeSubject,
+  renderHelp,
   renderSummary,
+  TYPES,
 } from "../.github/scripts/check-pr-title.mjs";
 
 test("accepts conventional titles and reports the version bump", () => {
@@ -75,8 +77,21 @@ test("summary names the bump, the error and the squash advice", () => {
   assert.match(renderSummary(check("feat: add index")), /minor/);
   const invalid = renderSummary(check("Add index"));
   assert.match(invalid, /is not valid/);
-  assert.match(invalid, /Accepted types/);
+  assert.match(invalid, /\| `feat` \| .* \| minor release/);
   const withCommits = renderSummary(check("fix: a", ["wip"]));
   assert.match(withCommits, /Squash and merge/);
   assert.match(withCommits, /`wip`/);
+});
+
+test("log help gives the reason, the format, every type and how to fix", () => {
+  const help = renderHelp(check("Fix: uppercase type"));
+  assert.match(help, /rejected: "Fix: uppercase type"/);
+  assert.match(help, /Reason: the type must be lowercase \("fix"\)\./);
+  assert.match(help, /<type>\(<optional scope>\): <description>/);
+  assert.match(help, /Why this check exists/);
+  assert.match(help, /Edit the pull request title/);
+  for (const type of TYPES) {
+    assert.match(help, new RegExp(`^  ${type} +\\S`, "m"), type);
+  }
+  assert.match(help, /^  fix +bug fix for users +patch release/m);
 });
