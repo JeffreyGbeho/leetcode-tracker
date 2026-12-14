@@ -1,0 +1,54 @@
+name: PR title
+
+# The pull request title becomes the commit message on `main` when the pull
+# request is squash-merged, and release-please reads that message to compute
+# the next version. This check keeps it parseable.
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Conventional title
+    # An edit of the description alone does not need a new run.
+    if: github.event.action != 'edited' || github.event.changes.title != null
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      # The checker comes from the base branch, so a pull request cannot
+      # change the rule it is checked against.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: List commit subjects
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api "repos/$REPO/pulls/$PR_NUMBER/commits" --paginate \
+            --jq '.[] | select((.parents | length) < 2) | .commit.message | split("\n")[0]' \
+            > "$RUNNER_TEMP/commits.txt"
+
+      - name: Check title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          COMMITS_FILE: ${{ runner.temp }}/commits.txt
+        run: |
+          if [ ! -f .github/scripts/check-pr-title.mjs ]; then
+            echo "::notice::The base branch has no title checker yet; skipping."
+            exit 0
+          fi
+          node .github/scripts/check-pr-title.mjs
