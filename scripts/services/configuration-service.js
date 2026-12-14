@@ -1,5 +1,55 @@
 export default class ConfigurationService {
+  /**
+   * Supported ways of arranging solution folders in the repository.
+   *
+   * - flat:    <problem>/<solution>            (the historical behavior)
+   * - pattern: <pattern>/<problem>/<solution>  (e.g. Arrays/1-TwoSum/)
+   * - topic:   <topic>/<problem>/<solution>    (e.g. Array/1-TwoSum/)
+   */
+  static FOLDER_SEGREGATION_MODES = Object.freeze([
+    "flat",
+    "pattern",
+    "topic",
+  ]);
+
+  /**
+   * Chrome storage key holding the selected folder segregation mode.
+   */
+  static FOLDER_SEGREGATION_KEY = "leetcode_tracker_folder_segregation";
+
   constructor() {}
+
+  /**
+   * Normalize a stored folder segregation mode.
+   *
+   * Unknown, missing or malformed values fall back to "flat" so an older
+   * installation keeps producing the same repository layout.
+   *
+   * @param {string} mode - Raw mode value from storage
+   * @returns {string} One of "flat", "pattern" or "topic"
+   */
+  static normalizeFolderSegregationMode(mode) {
+    const normalized = typeof mode === "string" ? mode.trim().toLowerCase() : "";
+
+    return ConfigurationService.FOLDER_SEGREGATION_MODES.includes(normalized)
+      ? normalized
+      : "flat";
+  }
+
+  /**
+   * Read the configured folder segregation mode from storage.
+   *
+   * @returns {Promise<string>} One of "flat", "pattern" or "topic"
+   */
+  async getFolderSegregationMode() {
+    const result = await this.getChromeStorageConfig([
+      ConfigurationService.FOLDER_SEGREGATION_KEY,
+    ]);
+
+    return ConfigurationService.normalizeFolderSegregationMode(
+      result[ConfigurationService.FOLDER_SEGREGATION_KEY]
+    );
+  }
 
   /**
    * Retrieves configuration from Chrome local storage
