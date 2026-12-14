@@ -4,6 +4,8 @@
  * Bulk synchronization runs inside the MV3 service worker, where no DOM is
  * available, so every transformation here is purely string based.
  */
+import PatternUtils from "./pattern-utils.js";
+
 export default class ReadmeUtils {
   /**
    * Build the full README content for a problem folder.
@@ -47,8 +49,65 @@ export default class ReadmeUtils {
     }
 
     sections.push("---", description);
+    sections.push(this.buildPatternSection(submission));
+    sections.push(this.buildTimeComplexitySection(submission));
+    sections.push(this.buildSpaceComplexitySection(submission));
 
     return `${sections.join("\n\n")}\n`;
+  }
+
+  /**
+   * Build the pattern section from the problem's LeetCode topic tags.
+   *
+   * @param {object} submission - Submission data enriched with question metadata
+   * @returns {string} Markdown pattern section
+   */
+  static buildPatternSection(submission) {
+    const topics =
+      submission.topicTags ?? submission.topics ?? submission.tags;
+
+    return `## Pattern\n\n${PatternUtils.formatPatterns(topics)}`;
+  }
+
+  /**
+   * Build the time complexity section.
+   *
+   * LeetCode does not expose Big-O values through its API, so a placeholder is
+   * written and the solution author can fill in the analysis.
+   *
+   * @param {object} submission - Submission data enriched with question metadata
+   * @returns {string} Markdown time complexity section
+   */
+  static buildTimeComplexitySection(submission) {
+    const complexity = submission.complexity || {};
+    const value = submission.timeComplexity || complexity.time;
+
+    return `## Time Complexity\n\n${this.complexityValue(value)}`;
+  }
+
+  /**
+   * Build the space complexity section.
+   *
+   * @param {object} submission - Submission data enriched with question metadata
+   * @returns {string} Markdown space complexity section
+   */
+  static buildSpaceComplexitySection(submission) {
+    const complexity = submission.complexity || {};
+    const value = submission.spaceComplexity || complexity.space;
+
+    return `## Space Complexity\n\n${this.complexityValue(value)}`;
+  }
+
+  /**
+   * Normalize a complexity value, falling back to a placeholder.
+   *
+   * @param {string} value - Complexity supplied with the submission
+   * @returns {string} Markdown-ready complexity value
+   */
+  static complexityValue(value) {
+    return typeof value === "string" && value.trim()
+      ? `\`${value.trim()}\``
+      : "`O(?)`";
   }
 
   /**

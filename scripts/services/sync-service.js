@@ -400,6 +400,10 @@ export default class SyncService {
         );
         problemObj.language = LanguageUtils.getLanguageInfo(submission.lang);
         problemObj.code = submission.code;
+        problemObj.topicTags = Array.isArray(submission.topicTags)
+          ? submission.topicTags
+          : [];
+        problemObj.title = submission.problemTitle || submission.title || "";
 
         // Every language of a problem lands in the same folder, so they all
         // share a single README built once from the problem statement.
