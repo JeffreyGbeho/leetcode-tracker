@@ -224,6 +224,31 @@ class PopupManager {
         this.updateStatsDisplay(message.data);
       }
     });
+
+    if (chrome.storage?.onChanged) {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== "local") {
+          return;
+        }
+        if (
+          changes.leetcode_tracker_token ||
+          changes.leetcode_tracker_username ||
+          changes.leetcode_tracker_repo ||
+          changes.leetcode_tracker_mode ||
+          changes.leetcode_tracker_subfolder
+        ) {
+          this.checkAuthStatus();
+        }
+        if (
+          changes.leetcode_tracker_sync_in_progress ||
+          changes.leetcode_tracker_last_sync_status ||
+          changes.leetcode_tracker_last_sync_message ||
+          changes.leetcode_tracker_last_sync_date
+        ) {
+          this.updateSyncStatus();
+        }
+      });
+    }
   }
 
   /**
@@ -381,13 +406,16 @@ class PopupManager {
       "leetcode_tracker_repo",
     ]);
 
-    if (!result.leetcode_tracker_token || !result.leetcode_tracker_username) {
-      DOM.authenticate.style.display = "block";
-    } else if (!result.leetcode_tracker_repo || !result.leetcode_tracker_mode) {
-      DOM.hookRepo.style.display = "block";
-    } else {
-      DOM.authenticated.style.display = "block";
-    }
+    const isAuthed = Boolean(
+      result.leetcode_tracker_token && result.leetcode_tracker_username
+    );
+    const hasRepo = Boolean(
+      result.leetcode_tracker_repo && result.leetcode_tracker_mode
+    );
+
+    DOM.authenticate.style.display = !isAuthed ? "block" : "none";
+    DOM.hookRepo.style.display = isAuthed && !hasRepo ? "block" : "none";
+    DOM.authenticated.style.display = isAuthed && hasRepo ? "block" : "none";
 
     this.updateUserInfos();
   }
@@ -611,6 +639,7 @@ class PopupManager {
 
       DOM.hookRepo.style.display = "none";
       DOM.authenticated.style.display = "block";
+      await this.updateUserInfos();
     } catch (error) {
       DOM.repoNameError.textContent = error.message;
     }

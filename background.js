@@ -252,6 +252,16 @@ class LeetCodeTrackerController {
           await this.saveUserInfos(request);
           sendResponse({ success: true });
         },
+        authCompleted: async () => {
+          try {
+            if (typeof chrome.action?.openPopup === "function") {
+              await chrome.action.openPopup();
+            }
+          } catch (_) {
+            // Ignore if popup cannot be opened programmatically
+          }
+          sendResponse({ success: true });
+        },
         syncSolvedProblems: () => {
           this.startSync();
           sendResponse({ status: "started" });
