@@ -1,7 +1,7 @@
 {
   "name": "LeetCode Tracker",
   "description": "Sync LeetCode's submissions with a GitHub repository",
-  "version": "1.10.2",
+  "version": "1.10.3",
   "manifest_version": 3,
   "author": "Jeffrey Gbeho",
   "action": {
@@ -16,12 +16,24 @@
     "service_worker": "background.js",
     "type": "module"
   },
-  "permissions": ["unlimitedStorage", "storage"],
-  "host_permissions": ["https://leetcode.com/*", "https://api.github.com/*"],
+  "permissions": [
+    "unlimitedStorage",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://leetcode.com/*",
+    "https://api.github.com/*"
+  ],
   "content_scripts": [
     {
-      "matches": ["https://leetcode.com/*", "https://github.com/*"],
-      "js": ["scripts/authorize.js", "scripts/loader.js"],
+      "matches": [
+        "https://leetcode.com/*",
+        "https://github.com/*"
+      ],
+      "js": [
+        "scripts/authorize.js",
+        "scripts/loader.js"
+      ],
       "run_at": "document_idle"
     }
   ],
@@ -34,7 +46,10 @@
         "scripts/services/*",
         "scripts/constants/*"
       ],
-      "matches": ["https://leetcode.com/*", "https://github.com/*"]
+      "matches": [
+        "https://leetcode.com/*",
+        "https://github.com/*"
+      ]
     }
   ]
 }
