@@ -394,7 +394,14 @@ export default class SyncService {
         // README uses; questionId is an internal database id that drifts from it.
         const questionNumber =
           submission.questionFrontendId || submission.questionId;
+        problemObj.titleSlug = submission.titleSlug || titleSlug;
+        problemObj.questionFrontendId = questionNumber;
+        problemObj.problemTitle =
+          submission.problemTitle || problem.stat?.question__title || "";
         problemObj.slug = `${questionNumber}-${submission.title}`;
+        problemObj.topicTags = Array.isArray(submission.topicTags)
+          ? submission.topicTags
+          : [];
         problemObj.difficulty = this.difficultyLevelToString(
           problem.difficulty.level
         );
