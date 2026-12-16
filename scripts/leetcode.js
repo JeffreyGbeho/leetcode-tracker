@@ -99,15 +99,59 @@
           // Fallback: leave isCommentEnabled false if storage not accessible
         }
 
+        const sourceEvent = await GithubService.allocateSourceEventMeta();
         const userComment = isCommentEnabled ? await this.showCommentPopup() : "";
+        await this.problem.ensureMetadata();
         this.problem.extractLanguageFromDOM();
         this.problem.extractCodeFromDOM();
         try {
-          await this.githubService.submitToGitHub(this.problem, userComment);
-          this.showToast(
-            `Problem ${this.problem.slug || ""} synced successfully`,
-            "success"
+          const result = await this.githubService.submitToGitHub(
+            this.problem,
+            userComment,
+            sourceEvent
           );
+          if (!result || result.reason === "already_in_progress") {
+            return;
+          }
+          if (result.reason === "invalid_config") {
+            this.showToast(
+              `Problem ${this.problem.slug || ""} sync failed: GitHub configuration is incomplete`,
+              "error"
+            );
+            return;
+          }
+          if (result.skipped) {
+            if (result.indexError) {
+              const indexMsg = result.indexError.split("\n")[0].slice(0, 100);
+              this.showToast(
+                `Problem ${this.problem.slug || ""} unchanged, but topic index update failed: ${indexMsg}`,
+                "error"
+              );
+            } else {
+              this.showToast(
+                `Problem ${this.problem.slug || ""} already up to date`,
+                "success"
+              );
+            }
+            return;
+          }
+          if (result.solutionSynced && result.indexError) {
+            const indexMsg = result.indexError.split("\n")[0].slice(0, 100);
+            this.showToast(
+              `Problem ${this.problem.slug || ""} synced, but topic index update failed: ${indexMsg}`,
+              "error"
+            );
+          } else if (result.solutionSynced) {
+            this.showToast(
+              `Problem ${this.problem.slug || ""} synced successfully`,
+              "success"
+            );
+          } else {
+            this.showToast(
+              `Problem ${this.problem.slug || ""} was not synced`,
+              "error"
+            );
+          }
         } catch (error) {
           const message = (error && error.message) ? error.message.split("\n")[0].slice(0, 140) : "Unknown error";
           this.showToast(
