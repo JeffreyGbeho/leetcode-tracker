@@ -2,9 +2,11 @@ import ConfigurationService from "./configuration-service.js";
 import {
   utf8ToBase64,
   base64ToUtf8,
+  buildProblemFolderSlug,
   createSourceEventMeta,
   deriveDeterministicFallbackSlug,
   entriesMatch,
+  normalizeSubfolder,
   normalizeProblemEntry,
   parseManagedIndex,
   mergeIndexEntries,
@@ -217,7 +219,18 @@ export default class GithubService {
 
     try {
       this.getSanitizedSlug();
-      const fileExists = await this.checkFileExistence();
+      let fileExists = await this.checkFileExistence();
+
+      if (
+        !fileExists &&
+        this.problem?.legacySlug &&
+        this.problem.legacySlug !== this.problem.slug
+      ) {
+        const resolvedSlug = await this.resolveExistingFolderSlug();
+        if (resolvedSlug === this.problem.legacySlug) {
+          fileExists = await this.checkFileExistence();
+        }
+      }
 
       let solutionSynced = false;
 
@@ -662,6 +675,53 @@ export default class GithubService {
       }
     }
     return sanitizedSlug;
+  }
+
+  /**
+   * Resolve whether an existing legacy DOM-named folder already exists on GitHub
+   * before creating a new canonical folder for the same problem.
+   *
+   * @returns {Promise<string>} Resolved folder slug to use for uploads and indexing
+   */
+  async resolveExistingFolderSlug() {
+    const canonicalSlug = this.getSanitizedSlug();
+    const legacySlug = this.problem?.legacySlug
+      ? String(this.problem.legacySlug).trim().replace(/^\/+|\/+$/g, "")
+      : "";
+
+    if (!legacySlug || legacySlug === canonicalSlug) {
+      return canonicalSlug;
+    }
+
+    const canonicalResponse = await this.fetchWithAuth(
+      this.buildFolderUrl(canonicalSlug),
+      "GET"
+    );
+    if (canonicalResponse.ok || canonicalResponse.status !== 404) {
+      return canonicalSlug;
+    }
+
+    const legacyResponse = await this.fetchWithAuth(
+      this.buildFolderUrl(legacySlug),
+      "GET"
+    );
+    if (legacyResponse.ok) {
+      this.problem.slug = legacySlug;
+      return legacySlug;
+    }
+
+    return canonicalSlug;
+  }
+
+  buildFolderUrl(folderSlug) {
+    const cleanSub = normalizeSubfolder(
+      this.userConfig?.leetcode_tracker_subfolder || ""
+    );
+    const subfolder = cleanSub ? `${cleanSub}/` : "";
+    const cleanFolder = String(folderSlug || "")
+      .trim()
+      .replace(/^\/+|\/+$/g, "");
+    return `${this.dataConfig.REPOSITORY_URL}${this.userConfig.leetcode_tracker_username}/${this.userConfig.leetcode_tracker_repo}/contents/${subfolder}${cleanFolder}`;
   }
 
   buildIndexEntry(problem = this.problem, sourceEvent = null) {

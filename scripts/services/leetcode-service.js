@@ -1,3 +1,5 @@
+import { kebabToPascalCase } from "../utils/topic-index-utils.js";
+
 /**
  * Service for interacting with LeetCode's API to fetch problem data and submissions.
  * Handles authentication, rate limiting, and data transformation for synchronization.
@@ -509,12 +511,6 @@ export default class LeetCodeService {
    * @returns {string} PascalCase converted string
    */
   kebabToPascalCase(str) {
-    const words = str.split("-");
-
-    const capitalizedWords = words.map(
-      (word) => word.charAt(0).toUpperCase() + word.slice(1)
-    );
-
-    return capitalizedWords.join("");
+    return kebabToPascalCase(str);
   }
 }

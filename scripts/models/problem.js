@@ -1,9 +1,14 @@
 import LanguageUtils from "../utils/language-utils.js";
 import LeetCodeService from "../services/leetcode-service.js";
+import {
+  buildProblemFolderSlug,
+  formatLegacyProblemFolderName,
+} from "../utils/topic-index-utils.js";
 
 export default class Problem {
   constructor() {
     this.slug = "";
+    this.legacySlug = "";
     this.titleSlug = "";
     this.questionFrontendId = "";
     this.problemTitle = "";
@@ -26,6 +31,7 @@ export default class Problem {
    */
   loadProblemFromDOM() {
     this.slug = "";
+    this.legacySlug = "";
     this.titleSlug = "";
     this.questionFrontendId = "";
     this.problemTitle = "";
@@ -72,13 +78,34 @@ export default class Problem {
       this.topicTags = metadata.topicTags;
     }
 
+    this.applyCanonicalFolderSlug();
     return metadata;
+  }
+
+  applyCanonicalFolderSlug() {
+    if (!this.legacySlug && this.slug) {
+      this.legacySlug = this.slug;
+    }
+    if (!this.questionFrontendId && this.slug) {
+      const idMatch = this.slug.match(/^(\d+)-/);
+      if (idMatch) {
+        this.questionFrontendId = idMatch[1];
+      }
+    }
+    if (this.questionFrontendId && this.titleSlug) {
+      this.slug = buildProblemFolderSlug(
+        this.questionFrontendId,
+        this.titleSlug,
+        this.slug
+      );
+    }
   }
 
   async ensureMetadata(options = {}) {
     if (!this.titleSlug) {
       this.getDescriptionUrl();
     }
+    this.applyCanonicalFolderSlug();
 
     if (this.metadataLoaded || !this.titleSlug) {
       return null;
@@ -229,6 +256,7 @@ export default class Problem {
         }
       }
       this.slug = this.formatProblemName(rawText);
+      this.legacySlug = this.slug;
     }
   }
 
@@ -258,18 +286,6 @@ export default class Problem {
   }
 
   formatProblemName(problemName) {
-    if (!problemName) {
-      return "";
-    }
-
-    let formatted = problemName.toString().trim();
-
-    formatted = formatted.replace(/\./g, "-").replace(/\s+/g, "");
-
-    formatted = formatted.replace(/^[\/\-_]+|[\/\-_]+$/g, '');
-
-    formatted = formatted.replace(/\//g, '-');
-
-    return formatted;
+    return formatLegacyProblemFolderName(problemName);
   }
 }
