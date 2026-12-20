@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.4](https://github.com/JeffreyGbeho/leetcode-tracker/compare/v1.10.3...v1.10.4) (2026-12-20)
+
+
+### Bug Fixes
+
+* decode and encode GitHub file content as UTF-8 ([#35](https://github.com/JeffreyGbeho/leetcode-tracker/issues/35)) ([5883e3e](https://github.com/JeffreyGbeho/leetcode-tracker/commit/5883e3e49a9387c8c9c3980742eb1b1fd47505c8))
+
 ## [1.10.3](https://github.com/JeffreyGbeho/leetcode-tracker/compare/v1.10.2...v1.10.3) (2026-12-16)
 
 
