@@ -1,5 +1,9 @@
 import ConfigurationService from "./configuration-service.js";
 import PatternUtils from "../utils/pattern-utils.js";
+import {
+  utf8ToBase64,
+  base64ToUtf8,
+} from "../utils/topic-index-utils.js";
 
 /**
  * Service for managing GitHub repository operations for LeetCode problem synchronization.
@@ -87,7 +91,7 @@ export default class GithubService {
       const fileExists = await this.checkFileExistence();
 
       if (fileExists && !this.syncMultipleSubmissionsSettingEnabled) {
-        const currentContent = atob(fileExists.content);
+        const currentContent = this.base64ToUtf8(fileExists.content);
         const newContent = this.getFormattedCode();
         const result = await this.configurationService.getChromeStorageConfig([
           "leetcode_tracker_code_submit",
@@ -452,11 +456,11 @@ export default class GithubService {
    * @returns {string} Base64 encoded string
    */
   utf8ToBase64(str) {
-    return btoa(
-      encodeURIComponent(str).replace(/%([0-9A-F]{2})/g, (match, p1) =>
-        String.fromCharCode("0x" + p1)
-      )
-    );
+    return utf8ToBase64(str);
+  }
+
+  base64ToUtf8(base64) {
+    return base64ToUtf8(base64);
   }
 
   /**

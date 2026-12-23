@@ -5,19 +5,30 @@ let dataConfig = {};
  * @param {*} code
  */
 async function getAccessToken(code) {
-  const response = await fetch(dataConfig.ACCESS_TOKEN_URL, {
-    method: "POST",
-    headers: dataConfig.HEADER,
-    body: JSON.stringify({
-      client_id: dataConfig.CLIENT_ID,
-      client_secret: dataConfig.CLIENT_SECRET,
-      code: code,
-    }),
-  });
+  try {
+    const response = await fetch(dataConfig.ACCESS_TOKEN_URL, {
+      method: "POST",
+      headers: dataConfig.HEADER,
+      body: JSON.stringify({
+        client_id: dataConfig.CLIENT_ID,
+        client_secret: dataConfig.CLIENT_SECRET,
+        code: code,
+      }),
+    });
 
-  const data = await response.json();
+    if (!response.ok) {
+      return;
+    }
 
-  getUserInfo(data.access_token);
+    const data = await response.json();
+    if (!data?.access_token) {
+      return;
+    }
+
+    await getUserInfo(data.access_token);
+  } catch (_) {
+    // Ignore OAuth network/parse errors gracefully
+  }
 }
 
 /**
@@ -33,24 +44,48 @@ async function getUserInfo(accessToken) {
     },
   });
 
-  const data = await response.json();
+  if (!response.ok) {
+    return;
+  }
 
-  chrome.runtime.sendMessage({
+  const data = await response.json();
+  if (!data?.login) {
+    return;
+  }
+
+  await chrome.runtime.sendMessage({
     type: "saveUserInfos",
     token: accessToken,
     username: data.login,
   });
+
+  try {
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete("code");
+    cleanUrl.searchParams.delete("iss");
+    window.history.replaceState({}, document.title, cleanUrl.toString());
+  } catch (_) {
+    // Ignore history cleanup errors
+  }
+
+  try {
+    await chrome.runtime.sendMessage({ type: "authCompleted" });
+  } catch (_) {
+    // Ignore notification errors
+  }
 }
 
 /**
  * Retrieve config file from the background script.
  */
 if (window.location.host === "github.com") {
-  const code = window.location.search.split("=")[1];
+  const code = new URLSearchParams(window.location.search).get("code");
 
-  chrome.runtime.sendMessage({ type: "getDataConfig" }).then((response) => {
-    dataConfig = response;
+  if (code) {
+    chrome.runtime.sendMessage({ type: "getDataConfig" }).then((response) => {
+      dataConfig = response;
 
-    getAccessToken(code);
-  });
+      getAccessToken(code);
+    });
+  }
 }

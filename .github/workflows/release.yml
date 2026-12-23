@@ -1,0 +1,126 @@
+name: Release
+
+# Keeps the release pull request up to date and, once it is merged, publishes
+# the tagged version to the Chrome Web Store. See CONTRIBUTING.md, "Releasing".
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check-credentials changes nothing in the store"
+        type: choice
+        options: [check-credentials, publish]
+        default: check-credentials
+      tag:
+        description: "Release tag to publish, e.g. v1.10.3 (publish mode only)"
+        type: string
+        required: false
+
+permissions: {}
+
+# Never cancel a release that has started.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Release pull request
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@v4
+        id: release
+
+  publish:
+    name: Publish to Chrome Web Store
+    needs: release-please
+    # A release created with GITHUB_TOKEN does not trigger other workflows,
+    # so publishing runs here, in the same workflow.
+    if: >-
+      ${{ !cancelled() && (
+        github.event_name == 'workflow_dispatch' ||
+        needs.release-please.outputs.release_created == 'true'
+      ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'publish' }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag_name }}
+    steps:
+      - name: Resolve release
+        id: meta
+        run: |
+          if [ "$MODE" = "check-credentials" ]; then
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::\"$TAG\" is not a release tag (expected vX.Y.Z)"
+            exit 1
+          fi
+          echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check Chrome Web Store credentials
+        if: env.MODE == 'check-credentials'
+        env:
+          CWS_SERVICE_ACCOUNT_JSON: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+        run: node .github/scripts/publish-chrome-web-store.mjs --check
+
+      - name: Run tests
+        if: env.MODE == 'publish'
+        run: npm test
+
+      - name: Build package
+        if: env.MODE == 'publish'
+        env:
+          OAUTH_CLIENT_ID: ${{ secrets.OAUTH_CLIENT_ID }}
+          OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node .github/scripts/build-extension.mjs \
+            --out "dist/leetcode-tracker-$VERSION.zip" \
+            --expect-version "$VERSION"
+
+      - name: Attach package to the GitHub release
+        if: env.MODE == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: gh release upload "$TAG" "dist/leetcode-tracker-$VERSION.zip" --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Submit to Chrome Web Store
+        if: env.MODE == 'publish'
+        env:
+          CWS_SERVICE_ACCOUNT_JSON: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node .github/scripts/publish-chrome-web-store.mjs \
+            --zip "dist/leetcode-tracker-$VERSION.zip" \
+            --expect-version "$VERSION"

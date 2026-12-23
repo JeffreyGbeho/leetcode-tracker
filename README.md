@@ -104,6 +104,8 @@ npm test
 
 Bug reports and pull requests are welcome. For a bug, the LeetCode problem URL and the language you submitted in are usually enough to reproduce it. For a change in behavior, open an issue first so we can agree on the approach.
 
+Pull request titles follow [Conventional Commits](https://www.conventionalcommits.org/) (`fix: ...`, `feat: ...`), because the next version number is computed from them. [CONTRIBUTING.md](CONTRIBUTING.md) explains the rule, how a pull request is merged, and how a release reaches the Chrome Web Store.
+
 Thanks to everyone who has reported issues and sent patches: [contributors](https://github.com/JeffreyGbeho/leetcode-tracker/graphs/contributors).
 
 ## License

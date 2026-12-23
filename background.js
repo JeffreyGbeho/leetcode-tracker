@@ -301,8 +301,18 @@ class LeetCodeTrackerController {
           const result = await chrome.storage.local.get(request.properties);
           sendResponse(result);
         },
-        saveUserInfos: () => {
-          this.saveUserInfos(request);
+        saveUserInfos: async () => {
+          await this.saveUserInfos(request);
+          sendResponse({ success: true });
+        },
+        authCompleted: async () => {
+          try {
+            if (typeof chrome.action?.openPopup === "function") {
+              await chrome.action.openPopup();
+            }
+          } catch (_) {
+            // Ignore if popup cannot be opened programmatically
+          }
           sendResponse({ success: true });
         },
         syncSolvedProblems: () => {
@@ -331,7 +341,7 @@ class LeetCodeTrackerController {
    * @param {Object} request - Request object containing username and token
    */
   saveUserInfos(request) {
-    chrome.storage.local.set({
+    return chrome.storage.local.set({
       leetcode_tracker_username: request.username,
       leetcode_tracker_token: request.token,
     });

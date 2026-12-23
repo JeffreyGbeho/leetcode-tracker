@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -23,3 +27,11 @@ jobs:
         run: node -e "JSON.parse(require('fs').readFileSync('manifest.json', 'utf8'))"
       - name: Run tests
         run: npm test
+      # The release build, with placeholder credentials: catches a broken
+      # package before it reaches `main`.
+      - name: Build package
+        if: matrix.node == 22
+        env:
+          OAUTH_CLIENT_ID: ci-placeholder
+          OAUTH_CLIENT_SECRET: ci-placeholder
+        run: node .github/scripts/build-extension.mjs --out dist/extension.zip
