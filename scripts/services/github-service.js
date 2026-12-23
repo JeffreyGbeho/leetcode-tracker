@@ -1,4 +1,5 @@
 import ConfigurationService from "./configuration-service.js";
+import PatternUtils from "../utils/pattern-utils.js";
 import {
   utf8ToBase64,
   base64ToUtf8,
@@ -20,6 +21,10 @@ export default class GithubService {
     this.problem = null;
     this.comment = "";
 
+    // "flat" preserves the original layout; "pattern" and "topic" add a
+    // grouping folder above each problem folder.
+    this.folderSegregationMode = "flat";
+
     // Make each instance independent to prevent race conditions
     this.instanceId = Math.random().toString(36).substr(2, 9);
   }
@@ -37,8 +42,13 @@ export default class GithubService {
         "leetcode_tracker_username",
         "leetcode_tracker_token",
         "leetcode_tracker_subfolder",
+        ConfigurationService.FOLDER_SEGREGATION_KEY,
       ]);
       this.dataConfig = await this.configurationService.getDataConfig();
+      this.folderSegregationMode =
+        ConfigurationService.normalizeFolderSegregationMode(
+          this.userConfig[ConfigurationService.FOLDER_SEGREGATION_KEY]
+        );
       const result = await this.configurationService.getChromeStorageConfig([
         "leetcode_tracker_sync_multiple_submission"
       ]);
@@ -454,14 +464,158 @@ export default class GithubService {
   }
 
   /**
+   * Sanitize a value so it can safely be used as a repository path segment.
+   *
+   * @param {string} value - User-visible folder name
+   * @param {string} fallback - Value to use when nothing usable remains
+   * @returns {string} Safe folder name
+   */
+  static sanitizeFolderSegment(value, fallback = "Misc") {
+    const cleaned = String(value ?? "")
+      .trim()
+      .replace(/[\\/]+/g, "-")
+      .replace(/[<>:"|?*#%]+/g, "")
+      .replace(/\s+/g, " ")
+      .replace(/^\.+$/, "")
+      .trim();
+
+    return cleaned || fallback;
+  }
+
+  /**
+   * Return the first topic tag, used by the "topic" segregation mode.
+   *
+   * Accepts either plain strings or LeetCode tag objects with `name`/`slug`.
+   *
+   * @param {Array<string|object>|string|object} topicTags - Problem topic tags
+   * @param {string} fallback - Folder name when no tag is available
+   * @returns {string} First usable topic tag
+   */
+  static getFirstTopicTag(topicTags, fallback = "Misc") {
+    const topics = Array.isArray(topicTags)
+      ? topicTags
+      : topicTags == null
+        ? []
+        : [topicTags];
+
+    for (const topic of topics) {
+      const raw =
+        typeof topic === "string"
+          ? topic
+          : topic?.name || topic?.slug || "";
+
+      if (typeof raw === "string" && raw.trim()) {
+        return raw.trim();
+      }
+    }
+
+    return fallback;
+  }
+
+  /**
+   * Return the topic tags stored on a problem, accepting the historical aliases.
+   *
+   * @param {Object} problem - Problem object
+   * @returns {Array<string|object>} Topic tags
+   */
+  getTopicTags(problem = this.problem) {
+    return problem?.topicTags ?? problem?.topics ?? problem?.tags ?? [];
+  }
+
+  /**
+   * Sanitize a problem slug before it becomes part of a repository path.
+   *
+   * @param {Object} problem - Problem object
+   * @returns {string} Sanitized slug
+   */
+  getSanitizedSlug(problem = this.problem) {
+    let sanitizedSlug = problem?.slug || "";
+
+    sanitizedSlug = sanitizedSlug.trim().replace(/^\/+|\/+$/g, "");
+    sanitizedSlug = sanitizedSlug.replace(/\/+/g, "/");
+
+    if (!sanitizedSlug || sanitizedSlug === "/" || sanitizedSlug === "-") {
+      sanitizedSlug = `problem-${Date.now()}`;
+    }
+
+    return sanitizedSlug;
+  }
+
+  /**
+   * Return the configured subfolder, without leading/trailing slashes.
+   *
+   * @returns {string} Subfolder path, or an empty string
+   */
+  getSubfolderPath() {
+    const subfolder = (this.userConfig?.leetcode_tracker_subfolder || "")
+      .trim()
+      .replace(/^\/+|\/+$/g, "")
+      .replace(/\/+/g, "/");
+
+    return subfolder;
+  }
+
+  /**
+   * Return the grouping folder for the active segregation mode.
+   *
+   * @param {Object} problem - Problem object
+   * @returns {string} Pattern folder, first-topic folder, or an empty string
+   */
+  getSegregationFolder(problem = this.problem) {
+    const topicTags = this.getTopicTags(problem);
+
+    switch (this.folderSegregationMode) {
+      case "pattern":
+        return PatternUtils.getPrimaryPattern(topicTags);
+      case "topic":
+        return GithubService.getFirstTopicTag(topicTags);
+      default:
+        return "";
+    }
+  }
+
+  /**
+   * Build the repository-relative folder that holds a problem's solutions.
+   *
+   * Examples (no subfolder):
+   * - flat:    1-TwoSum
+   * - pattern: Arrays/1-TwoSum
+   * - topic:   Array/1-TwoSum
+   *
+   * @param {Object} problem - Problem object
+   * @returns {string} Repository-relative problem folder
+   */
+  getProblemFolderPath(problem = this.problem) {
+    const segments = [];
+    const subfolder = this.getSubfolderPath();
+
+    if (subfolder) {
+      segments.push(subfolder);
+    }
+
+    const segregationFolder = this.getSegregationFolder(problem);
+
+    if (segregationFolder) {
+      segments.push(
+        GithubService.sanitizeFolderSegment(segregationFolder, "Misc")
+      );
+    }
+
+    segments.push(this.getSanitizedSlug(problem));
+
+    return segments.join("/");
+  }
+
+  /**
    * Build the GitHub API URL for file operations.
    * Constructs repository path with optional versioning support.
    *
    * Algorithm:
    * 1. Validate problem object exists
-   * 2. Add timestamp suffix if multiple submissions are enabled
-   * 3. Create version path for language-specific organization
-   * 4. Combine all components into complete GitHub API URL
+   * 2. Add the optional segregation folder and subfolder
+   * 3. Add timestamp suffix if multiple submissions are enabled
+   * 4. Create version path for language-specific organization
+   * 5. Combine all components into complete GitHub API URL
    *
    * @param {boolean} isSyncing - Whether this is part of bulk sync (affects versioning)
    * @param {string} file - Optional specific filename override
@@ -473,15 +627,7 @@ export default class GithubService {
       throw new Error("No problem set for URL building");
     }
 
-    let sanitizedSlug = this.problem.slug || "";
-
-    sanitizedSlug = sanitizedSlug.trim().replace(/^\/+|\/+$/g, '');
-
-    sanitizedSlug = sanitizedSlug.replace(/\/+/g, '/');
-
-    if (!sanitizedSlug || sanitizedSlug === '/' || sanitizedSlug === '-') {
-      sanitizedSlug = `problem-${Date.now()}`;
-    }
+    const sanitizedSlug = this.getSanitizedSlug();
 
     const dateTime =
       this.syncMultipleSubmissionsSettingEnabled && !isSyncing
@@ -496,11 +642,9 @@ export default class GithubService {
         ? `/version/${this.problem.language.langName}`
         : "";
 
-    const subfolder = this.userConfig.leetcode_tracker_subfolder
-      ? `${this.userConfig.leetcode_tracker_subfolder}/`
-      : "";
+    const problemFolder = this.getProblemFolderPath();
 
-    return `${this.dataConfig.REPOSITORY_URL}${this.userConfig.leetcode_tracker_username}/${this.userConfig.leetcode_tracker_repo}/contents/${subfolder}${sanitizedSlug}${versionPath}/${fileName}`;
+    return `${this.dataConfig.REPOSITORY_URL}${this.userConfig.leetcode_tracker_username}/${this.userConfig.leetcode_tracker_repo}/contents/${problemFolder}${versionPath}/${fileName}`;
   }
 
   /**

@@ -133,47 +133,100 @@ class GitHubService {
 
   /**
    * Build the base GitHub API URL for the connected repository.
-   * Constructs URL from stored user credentials and repository name.
+   * Used to discover the default branch before listing its file tree.
    *
-   * @returns {Promise<string>} Complete GitHub API URL for repository contents
+   * @returns {Promise<string>} GitHub API repository URL
    */
   async buildBasicGithubUrl() {
     const result = await chrome.storage.local.get([
       "leetcode_tracker_username",
       "leetcode_tracker_repo",
-      "leetcode_tracker_subfolder",
     ]);
-    const subfolder = result.leetcode_tracker_subfolder
-      ? `${result.leetcode_tracker_subfolder}/`
-      : "";
-    return `${this.env.REPOSITORY_URL}${result.leetcode_tracker_username}/${result.leetcode_tracker_repo}/contents/${subfolder}`;
+    return `${this.env.REPOSITORY_URL}${result.leetcode_tracker_username}/${result.leetcode_tracker_repo}`;
   }
 
   /**
    * Fetch all LeetCode problems from the connected GitHub repository.
-   * Filters repository contents to identify valid problem files.
+   * Walks the full repository tree so problem folders nested under pattern or
+   * topic groupings are counted as well as flat layouts.
    *
    * Algorithm:
-   * 1. Build GitHub API URL for repository contents
-   * 2. Fetch repository file list via GitHub API
-   * 3. Filter files matching LeetCode naming pattern (e.g., "1-TwoSum")
-   * 4. Extract problem IDs and convert to LeetCode format
-   * 5. Return structured problem data for statistics calculation
+   * 1. Build GitHub API URL for the repository
+   * 2. Read the default branch from the repository metadata
+   * 3. Fetch the recursive git tree for that branch
+   * 4. Filter paths under the optional subfolder for problem folders
+   * 5. Extract unique problem IDs and convert them to LeetCode format
    *
    * @returns {Promise<Array<Object>>} Array of problem objects with IDs
    */
   async getAllLeetCodeProblems() {
     try {
+      const config = await chrome.storage.local.get([
+        "leetcode_tracker_subfolder",
+        "leetcode_tracker_token",
+      ]);
       const url = await this.buildBasicGithubUrl();
-      const response = await fetch(url);
-      const data = await response.json();
+      const headers = { Accept: "application/vnd.github+json" };
 
-      return data
-        .filter((problem) => /^\d+-[A-Z]/.test(problem.name))
-        .map((problem) => ({
-          originalName: problem.name,
-          questionId: this.convertGithubToLeetCodeSlug(problem.name),
-        }));
+      if (config.leetcode_tracker_token) {
+        headers.Authorization = `token ${config.leetcode_tracker_token}`;
+      }
+
+      const repoResponse = await fetch(url, { headers });
+      if (!repoResponse.ok) {
+        return [];
+      }
+
+      const repoData = await repoResponse.json();
+      const branch = repoData.default_branch || "main";
+      const treeResponse = await fetch(
+        `${url}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+        { headers }
+      );
+
+      if (!treeResponse.ok) {
+        return [];
+      }
+
+      const treeData = await treeResponse.json();
+      const subfolder = (config.leetcode_tracker_subfolder || "")
+        .replace(/^\/+|\/+$/g, "")
+        .replace(/\/\/+/g, "/");
+      const prefix = subfolder ? `${subfolder}/` : "";
+      const problems = new Map();
+
+      (treeData.tree || []).forEach((entry) => {
+        if (
+          !entry ||
+          entry.type !== "blob" ||
+          typeof entry.path !== "string" ||
+          (prefix && !entry.path.startsWith(prefix))
+        ) {
+          return;
+        }
+
+        const relativePath = prefix
+          ? entry.path.slice(prefix.length)
+          : entry.path;
+        const folderName = relativePath
+          .split("/")
+          .find((segment) => /^\d+-/.test(segment));
+
+        if (!folderName) {
+          return;
+        }
+
+        const questionId = this.convertGithubToLeetCodeSlug(folderName);
+
+        if (!problems.has(questionId)) {
+          problems.set(questionId, {
+            originalName: folderName,
+            questionId,
+          });
+        }
+      });
+
+      return [...problems.values()];
     } catch (error) {
       return [];
     }

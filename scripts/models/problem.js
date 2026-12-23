@@ -8,6 +8,7 @@ export default class Problem {
     this.problemUrl = "";
     this.code = "";
     this.language = {};
+    this.topicTags = [];
     this.loadToken = 0;
   }
 
@@ -17,18 +18,50 @@ export default class Problem {
    * of extraction never reuses the previous problem's stale metadata, then
    * returns a Promise that resolves once extraction completes (or times out).
    */
-  loadProblemFromDOM() {
+  async loadProblemFromDOM() {
     this.slug = "";
     this.difficulty = "";
     this.description = "";
+    this.topicTags = [];
 
     const url = this.getDescriptionUrl();
 
     if (!url) {
-      return Promise.resolve();
+      return;
     }
 
-    return this.extractProblemInfos(url);
+    await this.extractProblemInfos(url);
+    this.extractTopicTagsFromDOM();
+  }
+
+  /**
+   * Read the topic tags shown on the current problem page.
+   *
+   * Bulk sync gets tags from the GraphQL API, but solutions submitted directly
+   * from a problem page have no submission payload yet, so pattern-based folder
+   * segregation reads them from the rendered tag links.
+   */
+  extractTopicTagsFromDOM() {
+    if (
+      typeof document === "undefined" ||
+      typeof document.querySelectorAll !== "function"
+    ) {
+      return;
+    }
+
+    const seen = new Set();
+    const topicTags = [];
+
+    for (const link of document.querySelectorAll('a[href*="/tag/"]')) {
+      const name = (link.textContent || "").trim();
+
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        topicTags.push(name);
+      }
+    }
+
+    this.topicTags = topicTags;
   }
 
   getDescriptionUrl() {
